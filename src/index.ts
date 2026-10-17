@@ -14,7 +14,7 @@
  */
 
 import { Buffer } from "node:buffer";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -270,7 +270,12 @@ const openaiCodex: UsageProvider = {
 };
 
 interface ClaudeCodeCredentials {
-	claudeAiOauth?: { accessToken?: string };
+	claudeAiOauth?: {
+		accessToken?: string;
+		refreshToken?: string;
+		expiresAt?: number;
+		scopes?: string[];
+	};
 }
 
 interface ClaudeUsageWindow {
@@ -295,19 +300,79 @@ const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_CACHE_MS = 5 * 60_000;
 let claudeUsageCache: { fetchedAt: number; data: ClaudeUsageResponse } | undefined;
 
+const CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const CLAUDE_USER_AGENT = "claude-cli/2.1.292 (external, cli)";
+// Renew this early so a token never expires mid-request.
+const CLAUDE_REFRESH_SKEW_MS = 5 * 60_000;
+
 function claudeCredentialsPath(): string {
 	const configDir = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 	return join(configDir, ".credentials.json");
 }
 
-async function loadClaudeAccessToken(): Promise<string | undefined> {
-	if (process.env.CLAUDE_CODE_OAUTH_TOKEN) return process.env.CLAUDE_CODE_OAUTH_TOKEN;
+async function readClaudeCredentials(): Promise<ClaudeCodeCredentials | undefined> {
 	try {
-		const credentials = JSON.parse(await readFile(claudeCredentialsPath(), "utf8")) as ClaudeCodeCredentials;
-		return credentials.claudeAiOauth?.accessToken;
+		return JSON.parse(await readFile(claudeCredentialsPath(), "utf8")) as ClaudeCodeCredentials;
 	} catch {
 		return undefined;
 	}
+}
+
+async function refreshClaudeAccessToken(credentials: ClaudeCodeCredentials): Promise<string | undefined> {
+	const oauth = credentials.claudeAiOauth;
+	if (!oauth?.refreshToken) return undefined;
+	try {
+		const res = await fetch(CLAUDE_TOKEN_URL, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+				"User-Agent": CLAUDE_USER_AGENT,
+			},
+			body: JSON.stringify({
+				grant_type: "refresh_token",
+				refresh_token: oauth.refreshToken,
+				client_id: CLAUDE_CLIENT_ID,
+				...(oauth.scopes?.length ? { scope: oauth.scopes.join(" ") } : {}),
+			}),
+		});
+		if (!res.ok) return undefined;
+		const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+		if (typeof data.access_token !== "string" || typeof data.refresh_token !== "string") return undefined;
+		if (typeof data.expires_in !== "number") return undefined;
+
+		// Refresh tokens rotate, so persist the new pair like Claude Code does.
+		credentials.claudeAiOauth = {
+			...oauth,
+			accessToken: data.access_token,
+			refreshToken: data.refresh_token,
+			expiresAt: Date.now() + data.expires_in * 1000,
+		};
+		await writeFile(claudeCredentialsPath(), JSON.stringify(credentials), { mode: 0o600 });
+		return data.access_token;
+	} catch {
+		return undefined;
+	}
+}
+
+// Serialize renewals so concurrent fetches share one in-flight refresh.
+let claudeRefresh: Promise<string | undefined> | undefined;
+
+async function loadClaudeAccessToken(): Promise<string | undefined> {
+	if (process.env.CLAUDE_CODE_OAUTH_TOKEN) return process.env.CLAUDE_CODE_OAUTH_TOKEN;
+	const credentials = await readClaudeCredentials();
+	if (!credentials?.claudeAiOauth?.accessToken) return undefined;
+	const oauth = credentials.claudeAiOauth;
+	if (typeof oauth.expiresAt !== "number" || oauth.expiresAt - Date.now() > CLAUDE_REFRESH_SKEW_MS) {
+		return oauth.accessToken;
+	}
+	// Access tokens live ~8h. Renew expired ones here instead of failing until
+	// Claude Code happens to run and refresh them.
+	claudeRefresh ??= refreshClaudeAccessToken(credentials).finally(() => {
+		claudeRefresh = undefined;
+	});
+	return claudeRefresh;
 }
 
 function formatClaudeWindow(label: string, window: ClaudeUsageWindow | null | undefined): string | undefined {
