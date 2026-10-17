@@ -544,10 +544,12 @@ export default function (pi: ExtensionAPI) {
 				USAGE_PROVIDERS.map(async (handler) => {
 					try {
 						if (!(await isConnected(handler, ctx))) return undefined;
+						// Treat a failed fetch as not connected: expired cookies/tokens
+						// (e.g. a stale usage-zen.json after logout) must not produce output.
 						const usage = await handler.fetch(ctx);
-						return `${handler.label}: ${usage ?? "usage unavailable"}`;
+						return usage ? `${handler.label}: ${usage}` : undefined;
 					} catch {
-						return `${handler.label}: usage unavailable`;
+						return undefined;
 					}
 				}),
 			);
