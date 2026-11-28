@@ -6,6 +6,8 @@
 
 Keep the package lightweight. Do not add runtime dependencies unless they are essential. Development-only dependencies are allowed for validation.
 
+`package.json` points `types` at `src/index.ts`, so the shipped source doubles as the package's TypeScript types. Keep the default export typed with `ExtensionAPI`.
+
 ## Package manager
 
 Use **Bun** for dependency and script management.

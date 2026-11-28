@@ -1,8 +1,9 @@
 {
   "name": "pi-usage-lite",
-  "version": "0.1.1",
-  "description": "A minimal Pi Coding Agent extension that keeps selected provider quotas visible in the footer.",
+  "version": "1.0.0",
+  "description": "A minimal Pi Coding Agent extension that shows Claude, Codex, Kimi, and OpenCode Zen usage limits in a row below the editor.",
   "type": "module",
+  "types": "./src/index.ts",
   "license": "MIT",
   "author": {
     "name": "HossinAmin",
