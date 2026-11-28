@@ -47,11 +47,13 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.0.4",
+    "@types/bun": "^1.4.5",
     "@types/node": "^26.6.4",
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tests",
+    "test": "bun test"
   },
   "packageManager": "bun@1.3.14"
 }

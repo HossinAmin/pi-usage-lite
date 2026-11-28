@@ -1,0 +1,3 @@
+[test]
+# Sandbox credentials, config files, and the network before any test file loads.
+preload = ["./tests/setup.ts"]
