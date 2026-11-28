@@ -6,6 +6,8 @@
 
 Keep the package lightweight. Do not add runtime dependencies unless they are essential. Development-only dependencies are allowed for validation.
 
+`package.json` points `types` at `src/index.ts`, so the shipped source doubles as the package's TypeScript types. Keep the default export typed with `ExtensionAPI`.
+
 ## Package manager
 
 Use **Bun** for dependency and script management.
@@ -13,8 +15,11 @@ Use **Bun** for dependency and script management.
 ```bash
 bun install
 bun run typecheck
+bun run test
 bun pm pack --dry-run
 ```
+
+CI and the release workflow pin Bun 1.3.14. If your local Bun is newer, run Bun commands that change dependencies with Bun 1.3.14 (for example `mise exec bun@1.3.14 -- bun ...`) so `bun.lock` stays compatible with `bun install --frozen-lockfile` in CI.
 
 Do not commit npm artifacts such as `package-lock.json`. The Bun lockfile is `bun.lock`.
 
@@ -46,6 +51,13 @@ Merging into `main` triggers the release workflow, which typechecks the extensio
 - Kimi must use progress bars like Codex and Claude, not `used/limit` text.
 - OpenCode Zen is credit-based, not quota-based. Keep Zen numeric-only and do not use a progress bar for it.
 
+## Tests
+
+- Tests live in `tests/` and run with `bun test`. Keep the plural directory name.
+- Test behavior through the extension's default export with the fakes in `tests/harness.ts`. Do not export internals from `src/index.ts` just to test them.
+- `tests/setup.ts` is preloaded through `bunfig.toml`. It points `PI_CODING_AGENT_DIR` and `CLAUDE_CONFIG_DIR` at a temporary directory and blocks real network access. Never weaken this: the Claude token-refresh path writes credential files.
+- Every bug fix should come with a regression test that fails without the fix.
+
 ## Security rules
 
 - Never commit API keys, OAuth tokens, cookies, workspace IDs, or credential files.
@@ -59,6 +71,7 @@ Before asking for commit approval, run:
 
 ```bash
 bun run typecheck
+bun run test
 bun pm pack --dry-run
 git diff --check
 git status --short --branch

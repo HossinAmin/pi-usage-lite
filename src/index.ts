@@ -14,7 +14,7 @@
  */
 
 import { Buffer } from "node:buffer";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -72,12 +72,21 @@ interface KimiQuotaDetail {
 	resetTime?: string;
 }
 
+interface KimiRatioWindow {
+	used_ratio?: number;
+	reset_time?: string;
+}
+
 interface KimiUsagesResponse {
-	usage?: KimiQuotaDetail; // weekly quota
+	usage?: KimiQuotaDetail; // weekly quota (legacy shape)
 	limits?: Array<{
 		window?: { duration?: number; timeUnit?: string };
-		detail?: KimiQuotaDetail; // session (5-hour) window
+		detail?: KimiQuotaDetail; // session window (legacy shape, omitted while no window is active)
 	}>;
+	usages?: {
+		limit_5h?: KimiRatioWindow; // session (5-hour) window
+		limit_7d?: KimiRatioWindow; // weekly quota
+	};
 }
 
 function parseKimiCount(value: string | undefined): number | undefined {
@@ -92,6 +101,41 @@ function formatKimiWindow(label: string, detail: KimiQuotaDetail | undefined): s
 	if (used === undefined || limit === undefined || limit <= 0) return undefined;
 	const percent = Math.round((used / limit) * 100);
 	return `${label} ${progressBar(percent)} ${percent}% ↻${fmtCountdown(detail?.resetTime ?? "")}`;
+}
+
+function formatKimiRatioWindow(label: string, window: KimiRatioWindow | undefined): string | undefined {
+	if (typeof window?.used_ratio !== "number" || !Number.isFinite(window.used_ratio)) return undefined;
+	const percent = Math.round(window.used_ratio * 100);
+	return `${label} ${progressBar(percent)} ${percent}% ↻${window.reset_time ? fmtCountdown(window.reset_time) : "?"}`;
+}
+
+// Find the 5-hour session window by its duration instead of assuming limits[0].
+function kimiSessionDetail(limits: KimiUsagesResponse["limits"]): KimiQuotaDetail | undefined {
+	if (!limits || limits.length === 0) return undefined;
+	const isSessionWindow = (entry: { window?: { duration?: number; timeUnit?: string } }): boolean => {
+		const duration = entry.window?.duration;
+		const unit = entry.window?.timeUnit ?? "";
+		if (typeof duration !== "number") return false;
+		if (/MINUTE/i.test(unit)) return duration >= 4 * 60 && duration <= 6 * 60;
+		if (/HOUR/i.test(unit)) return duration >= 4 && duration <= 6;
+		return false;
+	};
+	return (limits.find(isSessionWindow) ?? limits[0])?.detail;
+}
+
+// The session window briefly disappears from API responses around resets.
+// Keep rendering the last known window until its reset time passes.
+let kimiSessionCache: { percent: number; resetTime?: string } | undefined;
+
+function cacheKimiSession(percent: number, resetTime?: string): void {
+	kimiSessionCache = { percent, resetTime };
+}
+
+function renderKimiSession(): string | undefined {
+	if (!kimiSessionCache?.resetTime) return undefined;
+	const resetMs = Date.parse(kimiSessionCache.resetTime);
+	if (!Number.isFinite(resetMs) || resetMs <= Date.now()) return undefined;
+	return `5h ${progressBar(kimiSessionCache.percent)} ${kimiSessionCache.percent}% ↻${fmtCountdown(kimiSessionCache.resetTime)}`;
 }
 
 const kimiCoding: UsageProvider = {
@@ -118,12 +162,23 @@ const kimiCoding: UsageProvider = {
 		if (!res.ok) return undefined;
 
 		const data = (await res.json()) as KimiUsagesResponse;
-		const session = data.limits?.[0]?.detail; // 5-hour session window
-		const weekly = data.usage; // weekly quota
+
+		// Prefer the ratio-based shape; fall back to the legacy count-based windows.
+		const ratio = data.usages?.limit_5h;
+		if (typeof ratio?.used_ratio === "number" && Number.isFinite(ratio.used_ratio)) {
+			cacheKimiSession(Math.round(ratio.used_ratio * 100), ratio.reset_time);
+		} else {
+			const detail = kimiSessionDetail(data.limits);
+			const used = parseKimiCount(detail?.used);
+			const limit = parseKimiCount(detail?.limit);
+			if (used !== undefined && limit !== undefined && limit > 0) {
+				cacheKimiSession(Math.round((used / limit) * 100), detail?.resetTime);
+			}
+		}
 
 		const parts = [
-			formatKimiWindow("5h", session),
-			formatKimiWindow("wk", weekly),
+			renderKimiSession(),
+			formatKimiRatioWindow("wk", data.usages?.limit_7d) ?? formatKimiWindow("wk", data.usage),
 		].filter((part): part is string => part !== undefined);
 		return parts.length > 0 ? parts.join(" · ") : undefined;
 	},
@@ -215,7 +270,12 @@ const openaiCodex: UsageProvider = {
 };
 
 interface ClaudeCodeCredentials {
-	claudeAiOauth?: { accessToken?: string };
+	claudeAiOauth?: {
+		accessToken?: string;
+		refreshToken?: string;
+		expiresAt?: number;
+		scopes?: string[];
+	};
 }
 
 interface ClaudeUsageWindow {
@@ -240,19 +300,79 @@ const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_CACHE_MS = 5 * 60_000;
 let claudeUsageCache: { fetchedAt: number; data: ClaudeUsageResponse } | undefined;
 
+const CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const CLAUDE_USER_AGENT = "claude-cli/2.1.292 (external, cli)";
+// Renew this early so a token never expires mid-request.
+const CLAUDE_REFRESH_SKEW_MS = 5 * 60_000;
+
 function claudeCredentialsPath(): string {
 	const configDir = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 	return join(configDir, ".credentials.json");
 }
 
-async function loadClaudeAccessToken(): Promise<string | undefined> {
-	if (process.env.CLAUDE_CODE_OAUTH_TOKEN) return process.env.CLAUDE_CODE_OAUTH_TOKEN;
+async function readClaudeCredentials(): Promise<ClaudeCodeCredentials | undefined> {
 	try {
-		const credentials = JSON.parse(await readFile(claudeCredentialsPath(), "utf8")) as ClaudeCodeCredentials;
-		return credentials.claudeAiOauth?.accessToken;
+		return JSON.parse(await readFile(claudeCredentialsPath(), "utf8")) as ClaudeCodeCredentials;
 	} catch {
 		return undefined;
 	}
+}
+
+async function refreshClaudeAccessToken(credentials: ClaudeCodeCredentials): Promise<string | undefined> {
+	const oauth = credentials.claudeAiOauth;
+	if (!oauth?.refreshToken) return undefined;
+	try {
+		const res = await fetch(CLAUDE_TOKEN_URL, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+				"User-Agent": CLAUDE_USER_AGENT,
+			},
+			body: JSON.stringify({
+				grant_type: "refresh_token",
+				refresh_token: oauth.refreshToken,
+				client_id: CLAUDE_CLIENT_ID,
+				...(oauth.scopes?.length ? { scope: oauth.scopes.join(" ") } : {}),
+			}),
+		});
+		if (!res.ok) return undefined;
+		const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+		if (typeof data.access_token !== "string" || typeof data.refresh_token !== "string") return undefined;
+		if (typeof data.expires_in !== "number") return undefined;
+
+		// Refresh tokens rotate, so persist the new pair like Claude Code does.
+		credentials.claudeAiOauth = {
+			...oauth,
+			accessToken: data.access_token,
+			refreshToken: data.refresh_token,
+			expiresAt: Date.now() + data.expires_in * 1000,
+		};
+		await writeFile(claudeCredentialsPath(), JSON.stringify(credentials), { mode: 0o600 });
+		return data.access_token;
+	} catch {
+		return undefined;
+	}
+}
+
+// Serialize renewals so concurrent fetches share one in-flight refresh.
+let claudeRefresh: Promise<string | undefined> | undefined;
+
+async function loadClaudeAccessToken(): Promise<string | undefined> {
+	if (process.env.CLAUDE_CODE_OAUTH_TOKEN) return process.env.CLAUDE_CODE_OAUTH_TOKEN;
+	const credentials = await readClaudeCredentials();
+	if (!credentials?.claudeAiOauth?.accessToken) return undefined;
+	const oauth = credentials.claudeAiOauth;
+	if (typeof oauth.expiresAt !== "number" || oauth.expiresAt - Date.now() > CLAUDE_REFRESH_SKEW_MS) {
+		return oauth.accessToken;
+	}
+	// Access tokens live ~8h. Renew expired ones here instead of failing until
+	// Claude Code happens to run and refresh them.
+	claudeRefresh ??= refreshClaudeAccessToken(credentials).finally(() => {
+		claudeRefresh = undefined;
+	});
+	return claudeRefresh;
 }
 
 function formatClaudeWindow(label: string, window: ClaudeUsageWindow | null | undefined): string | undefined {
@@ -544,10 +664,12 @@ export default function (pi: ExtensionAPI) {
 				USAGE_PROVIDERS.map(async (handler) => {
 					try {
 						if (!(await isConnected(handler, ctx))) return undefined;
+						// Treat a failed fetch as not connected: expired cookies/tokens
+						// (e.g. a stale usage-zen.json after logout) must not produce output.
 						const usage = await handler.fetch(ctx);
-						return `${handler.label}: ${usage ?? "usage unavailable"}`;
+						return usage ? `${handler.label}: ${usage}` : undefined;
 					} catch {
-						return `${handler.label}: usage unavailable`;
+						return undefined;
 					}
 				}),
 			);
