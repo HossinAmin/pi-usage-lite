@@ -1,12 +1,39 @@
 # pi-usage-lite
 
+[![npm version](https://img.shields.io/npm/v/pi-usage-lite)](https://www.npmjs.com/package/pi-usage-lite)
+[![npm downloads](https://img.shields.io/npm/d18m/pi-usage-lite)](https://www.npmjs.com/package/pi-usage-lite)
+[![CI](https://github.com/HossinAmin/pi-usage-lite/actions/workflows/ci.yml/badge.svg)](https://github.com/HossinAmin/pi-usage-lite/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/npm/l/pi-usage-lite)](./LICENSE)
+
 A minimal, dependency-free [Pi Coding Agent](https://pi.dev) extension that keeps selected provider usage and quota information visible in a dedicated row below the editor.
+
+```text
+claude claude-sonnet-4-5 · 5h [██░░░░░░] 23% ↻2h14m · wk [█░░░░░░░] 12% ↻4d3h
+```
 
 The extension is intentionally small: one TypeScript file, no runtime package dependencies, automatic display refreshes, and two commands.
 
 **Packages:** [Pi package](https://pi.dev/packages/pi-usage-lite) · [npm package](https://www.npmjs.com/package/pi-usage-lite)
 
-> **Status:** early release. Some provider usage endpoints are undocumented and may change without notice.
+## Install
+
+Install the latest release from npm using Pi:
+
+```bash
+pi install npm:pi-usage-lite
+```
+
+Then restart Pi or run:
+
+```text
+/reload
+```
+
+To pin a specific version, use an exact npm version:
+
+```bash
+pi install npm:pi-usage-lite@1.0.0
+```
 
 ## Features
 
@@ -25,29 +52,18 @@ The extension is intentionally small: one TypeScript file, no runtime package de
 | Claude Code Bridge | Five-hour, weekly, Opus, Sonnet, and extra-usage information when available |
 | OpenCode Zen | Numeric credit balance and spending information |
 
-Quota-window providers use the same display style: window label, usage bar, used percentage, and reset countdown. OpenCode Zen remains numeric because it is credit-based rather than quota-based.
-
-Provider data is shown only when Pi has compatible credentials configured.
-
-## Install
-
-Install the latest release from npm using Pi:
-
-```bash
-pi install npm:pi-usage-lite
-```
-
-Then restart Pi or run:
+The row shows the active model's provider. Example rows for each provider:
 
 ```text
-/reload
+kimi kimi-k2 · 5h [███░░░░░] 42% ↻2h30m · wk [█░░░░░░░] 10% ↻3d0h
+codex gpt-5.5 · 5h [██░░░░░░] 23% ↻2h14m · wk [█████░░░] 62% ↻4d3h
+claude claude-sonnet-4-5 · 5h [██░░░░░░] 23% ↻2h14m · wk [█░░░░░░░] 12% ↻4d3h · extra 12.50/50.00 USD
+zen grok-code · 75.00/100.00 credits · 25% used
 ```
 
-Package pages are available on [Pi](https://pi.dev/packages/pi-usage-lite) and [npm](https://www.npmjs.com/package/pi-usage-lite). To pin a specific version, use an exact npm version:
+Quota-window providers use the same display style: window label, usage bar, used percentage, and time until the window resets (`↻`). OpenCode Zen remains numeric because it is credit-based rather than quota-based.
 
-```bash
-pi install npm:pi-usage-lite@0.1.1
-```
+Provider data is shown only when Pi has compatible credentials configured.
 
 ## Commands
 
@@ -104,7 +120,7 @@ export OPENCODE_ZEN_AUTH_COOKIE="your-open-code-auth-cookie"
 ## Compatibility notes
 
 - The extension registers `/usage`. Do not load it alongside another extension that registers the same command.
-- Usage endpoints and response formats are provider-controlled and may change.
+- Usage endpoints and response formats are provider-controlled, and some are undocumented. They may change without notice.
 - The usage row displays the last successful value if a refresh fails, so values can be stale until the next successful refresh.
 - The extension uses Pi's widget API below the editor and does not replace Pi's built-in footer renderer.
 - This project is not affiliated with Pi, OpenAI, Anthropic, Moonshot AI, Kimi, or OpenCode.
@@ -119,8 +135,11 @@ Useful local commands:
 # Install development dependencies
 bun install
 
-# Typecheck the extension
+# Typecheck the extension and tests
 bun run typecheck
+
+# Run the tests
+bun run test
 
 # Try the package locally
 pi -e .
@@ -129,7 +148,9 @@ pi -e .
 ${EDITOR:-nano} src/index.ts
 ```
 
-There is no build step for users; Pi loads the TypeScript source through Jiti. Development dependencies are used only for local typechecking and release validation.
+There is no build step for users; Pi loads the TypeScript source through Jiti. Development dependencies are used only for local typechecking, tests, and release validation.
+
+The tests in [`tests/`](./tests) load the extension into a fake Pi session with mocked provider responses. They run sandboxed: credential and config paths point at a temporary directory, and real network requests are blocked.
 
 ## License
 
