@@ -1,17 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { Buffer } from "node:buffer";
-import { DAY, HOUR, MINUTE, NOW, createContext, json, loadExtension, mockFetch, useTestEnvironment } from "./harness.ts";
+import { DAY, HOUR, MINUTE, NOW, codexToken, createContext, json, loadExtension, mockFetch, useTestEnvironment } from "./harness.ts";
 
 useTestEnvironment();
 
 const CODEX_USAGE = "https://chatgpt.com/backend-api/wham/usage";
-
-/** An unsigned JWT shaped like ChatGPT's access token. */
-function codexToken(accountId?: string): string {
-	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-	const claims = accountId ? { "https://api.openai.com/auth": { chatgpt_account_id: accountId } } : {};
-	return `${encode({ alg: "none" })}.${encode(claims)}.sig`;
-}
 
 function codexContext(token = codexToken("acct_123")) {
 	return createContext({ provider: "openai-codex", model: "gpt-5.5", auth: { "openai-codex": { apiKey: token } } });
@@ -63,6 +55,23 @@ describe("OpenAI Codex", () => {
 		await extension.emit("model_select", pi.ctx);
 
 		expect(pi.row).toBe("codex gpt-5.5 · day [░░░░░░░░] 0% ↻now · limit [████████] 100% ↻?");
+	});
+
+	test("isolates workspace members but reuses a member's reading after token rotation", async () => {
+		const first = codexToken("shared", "first-member");
+		const second = codexToken("shared", "second-member");
+		const requests = mockFetch({
+			[CODEX_USAGE]: (request) => {
+				const used = request.headers.get("authorization") === `Bearer ${second}` ? 31 : 17;
+				return json({ rate_limit: { primary_window: { used_percent: used } } });
+			},
+		});
+		for (const [token, percent] of [[first, "17%"], [second, "31%"], [`${first}-rotated`, "17%"]] as const) {
+			const pi = codexContext(token);
+			await (await loadExtension()).emit("model_select", pi.ctx);
+			expect(pi.row).toContain(percent);
+		}
+		expect(requests).toHaveLength(2);
 	});
 
 	test("skips the request when the token has no ChatGPT account id", async () => {

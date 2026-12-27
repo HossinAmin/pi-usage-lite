@@ -38,9 +38,10 @@ pi install npm:pi-usage-lite@1.0.0
 ## Features
 
 - Shows usage in its own row below Pi's editor for the active model provider, keeping it separate from other extensions' footer statuses without replacing Pi's footer.
-- Refreshes when a session starts, when the model changes, after each agent run, and every 60 seconds.
-- Keeps the last known values visible when a later refresh fails.
-- Provides `/usage` to refresh the active provider.
+- Shares usage across Pi sessions for all supported providers. Different models on the same plan share the numbers, but each row keeps its own model name.
+- Updates the row on startup, model changes, and after agent runs. A single timer per session checks for updates every five seconds.
+- Keeps the last known values visible when a later refresh fails, for up to five hours.
+- Provides `/usage` to request new numbers for the active provider right away.
 - Provides `/usage-all` to show usage for every supported provider currently connected to Pi.
 
 ## Supported providers
@@ -65,15 +66,23 @@ Quota-window providers use the same display style: window label, usage bar, used
 
 Provider data is shown only when Pi has compatible credentials configured.
 
+## Multiple sessions
+
+Sessions using the same Pi agent directory share one `usage-cache.json` file. Readings are kept separate by provider and account, not by model. When usage is due, one session requests it and the others pick up the result on their next five-second check. Kimi, Codex and Zen refresh about once a minute; Claude refreshes about every two minutes.
+
+Different accounts can fetch in parallel. Codex readings are also separated by workspace member. A short write lock protects the file while each session merges its update. If the agent directory is unwritable, sessions can still use their own in-memory readings.
+
+The cache is limited to 256 KiB, with no account limit. If an update would exceed that size, the least recently checked accounts are removed first. A single reading too large to fit stays local. If the file is already oversized, Pi skips it and rebuilds it on the next write.
+
 ## Commands
 
 ### `/usage`
 
-Refreshes the usage row for the currently selected model's provider.
+Requests fresh usage for the active provider, bypassing the usual interval. If another session is already fetching the same account, the command waits for that result instead of duplicating the request. It reports failures without adding anything to the row.
 
 ### `/usage-all`
 
-Checks every supported provider that appears connected and displays the available usage information in a notification.
+Shows connected plans in a notification, using the shared readings and refreshing those that are due. Providers whose last request failed are omitted.
 
 ## OpenCode Zen dashboard fallback
 
@@ -114,6 +123,7 @@ export OPENCODE_ZEN_AUTH_COOKIE="your-open-code-auth-cookie"
 - This repository does not contain provider API keys, OAuth tokens, cookies, or workspace credentials.
 - At runtime, the extension reads credentials from Pi's provider authentication, supported environment variables, Claude Code's OAuth configuration, or the optional local configuration files described above.
 - Credentials are used only to request usage information from their corresponding provider endpoints.
+- The shared file (`~/.pi/agent/usage-cache.json` by default) contains display values, reset times, refresh metadata and opaque account fingerprints. It does not store credentials, raw account IDs or full API responses. It is created with mode `0600`.
 - Like every Pi extension, this extension runs with your operating-system user permissions. Review the source before installing it.
 - The OpenCode dashboard fallback relies on web-session cookies and undocumented page/server behavior. It is more fragile than the official credits API and may stop working after an OpenCode deployment.
 
@@ -121,13 +131,15 @@ export OPENCODE_ZEN_AUTH_COOKIE="your-open-code-auth-cookie"
 
 - The extension registers `/usage`. Do not load it alongside another extension that registers the same command.
 - Usage endpoints and response formats are provider-controlled, and some are undocumented. They may change without notice.
-- The usage row displays the last successful value if a refresh fails, so values can be stale until the next successful refresh.
+- After a rate limit (HTTP 429), automatic requests for that account pause across sessions for 5, 10, then 15 minutes, or longer if the server asks. Other accounts are unaffected. `/usage` still tries right away, but a failed manual request does not shorten the pause.
 - The extension uses Pi's widget API below the editor and does not replace Pi's built-in footer renderer.
 - This project is not affiliated with Pi, OpenAI, Anthropic, Moonshot AI, Kimi, or OpenCode.
 
 ## Development
 
 The extension source is [`src/index.ts`](./src/index.ts).
+
+To add a provider, register a `UsageProvider` in `USAGE_PROVIDERS`. Its `connect` method resolves the login and returns identity inputs plus a `fetch` function. Use `usageRequest` for HTTP and return only quota windows (with absolute reset times) or display text for credits. The common layer handles account fingerprinting, storage, locks, retries, timers and both commands. Override `refreshMs` only if the provider needs a different interval. Add the provider to the shared behavior tests in [`tests/shared.test.ts`](./tests/shared.test.ts).
 
 Useful local commands:
 

@@ -3,6 +3,8 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	AGENT_DIR,
+	MINUTE,
+	advanceTo,
 	createContext,
 	json,
 	loadExtension,
@@ -58,9 +60,27 @@ describe("OpenCode Zen", () => {
 		expect(serverRequest?.headers.get("cookie")).toBe("auth=cookie-value");
 		expect(new URL(serverRequest?.url ?? "").searchParams.get("args")).toContain("wrk_test");
 
+		advanceTo(MINUTE);
 		await extension.emit("agent_settled", pi.ctx);
 		expect(requestsTo(requests, ZEN_CREDITS)).toHaveLength(1);
 		expect(requestsTo(requests, ZEN_SERVER)).toHaveLength(2);
+	});
+
+	test("the fallback balance is shared only within the same workspace", async () => {
+		process.env.OPENCODE_ZEN_AUTH_COOKIE = "test-cookie";
+		process.env.OPENCODE_ZEN_WORKSPACE_ID = "test-workspace-a";
+		let balance = 100000000;
+		const requests = mockFetch({ [ZEN_SERVER]: () => text(`{balance: ${balance}}`) });
+		await (await loadExtension()).emit("model_select", zenContext().ctx);
+		const other = await loadExtension();
+		const pi = zenContext();
+		balance = 200000000;
+		await other.emit("model_select", pi.ctx);
+		expect(pi.row).toContain("balance $1.00");
+		process.env.OPENCODE_ZEN_WORKSPACE_ID = "test-workspace-b";
+		await other.emit("model_select", pi.ctx);
+		expect(pi.row).toContain("balance $2.00");
+		expect(requests).toHaveLength(2);
 	});
 
 	test("reads usage-zen.json and falls back to the workspace page", async () => {

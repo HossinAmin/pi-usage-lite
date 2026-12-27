@@ -2,6 +2,22 @@
 
 All notable changes to pi-usage-lite are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- All supported providers share one private `usage-cache.json` across Pi sessions. Sessions on the same account pick up updates within about five seconds, even when using different models.
+- The shared cache is capped at 256 KiB, not a fixed number of accounts. Updates evict the least recently checked accounts only when needed.
+- Automatic refreshes run about once a minute per account (two minutes for Claude). Rate limits pause retries across sessions for the affected account only.
+
+### Fixed
+
+- `/usage` bypasses saved readings, joins an in-progress request for the same account, and reports failures instead of always reporting success.
+- Only one Pi session at a time renews an expired Claude login. Renewal preserves credential symlinks and checks for logout or login changes before saving.
+- Codex readings are kept separate for different members of the same workspace.
+- A failed `/usage` no longer shortens an existing rate-limit cooldown.
+- If Pi cannot resolve credentials after switching models, the row no longer shows the previous provider's usage.
+
 ## [1.0.0]
 
 First stable release. The `/usage` and `/usage-all` commands, the `usage-zen.json` file, and the `OPENCODE_ZEN_*` environment variables are now covered by semantic versioning.

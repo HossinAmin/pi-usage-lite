@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, setSystemTime } from "bun:test";
+import { Buffer } from "node:buffer";
 import { mkdirSync, rmSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AGENT_DIR, CLAUDE_CONFIG_DIR, blockedFetch } from "./setup.ts";
@@ -51,8 +52,8 @@ let loads = 0;
 
 /**
  * Load a fresh copy of the extension and register it with a fake Pi.
- * A new module instance per test keeps module-level caches (Claude usage,
- * Kimi session window, Zen API support) from leaking between tests.
+ * A new module instance simulates a separate process. Only the sandboxed
+ * files are shared between sessions, not their in-memory fallback state.
  */
 export async function loadExtension() {
 	const extensionModule = (await import(`../src/index.ts?load=${++loads}`)) as typeof import("../src/index.ts");
@@ -82,6 +83,15 @@ export async function loadExtension() {
 			await handler("", ctx);
 		},
 	};
+}
+
+/** An unsigned JWT shaped like ChatGPT's access token. */
+export function codexToken(accountId?: string, userId?: string): string {
+	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+	const claims = accountId
+		? { "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_user_id: userId } }
+		: {};
+	return `${encode({ alg: "none" })}.${encode(claims)}.sig`;
 }
 
 export interface ProviderAuth {

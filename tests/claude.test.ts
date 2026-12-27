@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { describe, expect, setSystemTime, test } from "bun:test";
+import { mkdir, readFile, readdir, readlink, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+	AGENT_DIR,
 	CLAUDE_CONFIG_DIR,
 	DAY,
 	HOUR,
@@ -83,7 +84,7 @@ describe("Claude Code Bridge", () => {
 		expect(pi.row).toBe("claude claude-sonnet-4-5 · extra enabled");
 	});
 
-	test("reuses a valid stored token and caches usage for five minutes", async () => {
+	test("reuses a valid stored token and requests usage every two minutes", async () => {
 		await writeCredentials(NOW.getTime() + HOUR);
 		const requests = mockFetch({ [CLAUDE_USAGE]: usageWindows });
 		const extension = await loadExtension();
@@ -93,11 +94,11 @@ describe("Claude Code Bridge", () => {
 		expect(pi.row).toBe("claude claude-sonnet-4-5 · 5h [██░░░░░░] 23% ↻2h14m");
 		expect(requests[0]?.headers.get("authorization")).toBe("Bearer old-access");
 
-		advanceTo(4 * MINUTE);
+		advanceTo(2 * MINUTE - 1);
 		await extension.emit("agent_settled", pi.ctx);
 		expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(1);
 
-		advanceTo(6 * MINUTE);
+		advanceTo(2 * MINUTE);
 		await extension.emit("agent_settled", pi.ctx);
 		expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(2);
 		expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(0);
@@ -136,6 +137,54 @@ describe("Claude Code Bridge", () => {
 		});
 	});
 
+	for (const action of ["switch", "logout"] as const) {
+		test(`does not undo a concurrent account ${action} while renewing`, async () => {
+			await writeCredentials(NOW.getTime() + 6 * MINUTE);
+			const replacement = JSON.stringify({ claudeAiOauth: { accessToken: "other-login" } });
+			const requests = mockFetch({
+				[CLAUDE_USAGE]: usageWindows,
+				[CLAUDE_TOKEN]: async () => {
+					// Claude Code can update this file without taking the extension's lock.
+					if (action === "switch") await writeFile(CREDENTIALS, replacement);
+					else await rm(CREDENTIALS);
+					return json({ access_token: "rotated", refresh_token: "rotated-refresh", expires_in: 28_800 });
+				},
+			});
+			const extension = await loadExtension();
+			const pi = claudeContext();
+			await extension.emit("model_select", pi.ctx);
+			expect(pi.row).toContain("23%");
+
+			advanceTo(2 * MINUTE);
+			await extension.command("usage", pi.ctx);
+
+			expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(1);
+			if (action === "switch") expect(await readFile(CREDENTIALS, "utf8")).toBe(replacement);
+			expect(await readdir(CLAUDE_CONFIG_DIR)).toEqual(action === "switch" ? [".credentials.json"] : []);
+			expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(1);
+			expect(pi.row).toContain("usage n/a");
+			expect(pi.notifications.at(-1)?.type).toBe("warning");
+		});
+	}
+
+	test("renews the target of a credential symlink without replacing the link", async () => {
+		const target = join(CLAUDE_CONFIG_DIR, "login.json");
+		await writeCredentials(NOW.getTime() - 1_000);
+		await rename(CREDENTIALS, target);
+		await symlink("login.json", CREDENTIALS);
+		mockFetch({
+			[CLAUDE_TOKEN]: () => json({ access_token: "rotated", refresh_token: "rotated-refresh", expires_in: 28_800 }),
+			[CLAUDE_USAGE]: usageWindows,
+		});
+		const pi = claudeContext();
+		await (await loadExtension()).emit("model_select", pi.ctx);
+
+		expect(pi.row).toContain("23%");
+		expect(await readlink(CREDENTIALS)).toBe("login.json");
+		expect(JSON.parse(await readFile(target, "utf8")).claudeAiOauth.accessToken).toBe("rotated");
+		expect((await stat(target)).mode & 0o777).toBe(0o600);
+	});
+
 	test("leaves credentials untouched when renewal fails", async () => {
 		await writeCredentials(NOW.getTime() - 1_000);
 		const before = await readCredentials();
@@ -151,5 +200,319 @@ describe("Claude Code Bridge", () => {
 		expect(pi.row).toBe("claude claude-sonnet-4-5 · usage n/a");
 		expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(0);
 		expect(await readCredentials()).toEqual(before);
+	});
+});
+
+/** Open Pi sessions. Each loads its own copy of the extension, like separate processes. */
+async function openSessions(count: number) {
+	return Promise.all(
+		Array.from({ length: count }, async () => {
+			const extension = await loadExtension();
+			const pi = claudeContext();
+			return {
+				pi,
+				refresh: () => extension.emit("agent_settled", pi.ctx),
+				usage: () => extension.command("usage", pi.ctx),
+				usageAll: () => extension.command("usage-all", pi.ctx),
+				/** The percentage on screen, such as "17%". */
+				get percent() {
+					return pi.row?.match(/\d+%/)?.[0];
+				},
+			};
+		}),
+	);
+}
+
+/** A fake usage endpoint whose number, status, and speed can change during a test. */
+function claudeEndpoint(utilization: number) {
+	process.env.CLAUDE_CODE_OAUTH_TOKEN = "env-token";
+	const endpoint = {
+		utilization,
+		status: 200,
+		headers: {} as Record<string, string>,
+		delayMs: 0,
+		requests: [] as Request[],
+	};
+	endpoint.requests = mockFetch({
+		[CLAUDE_USAGE]: async () => {
+			if (endpoint.delayMs) await Bun.sleep(endpoint.delayMs);
+			return endpoint.status === 200
+				? json({ five_hour: { utilization: endpoint.utilization, resets_at: null } })
+				: json({ error: {} }, { status: endpoint.status, headers: endpoint.headers });
+		},
+	});
+	return endpoint;
+}
+
+describe("Claude usage across sessions", () => {
+	test("every session shows the numbers that one of them requested", async () => {
+		const endpoint = claudeEndpoint(17);
+		const sessions = await openSessions(3);
+
+		for (const [index, utilization] of [17, 21, 30].entries()) {
+			advanceTo(index * MINUTE);
+			endpoint.utilization = utilization;
+			await sessions[index]?.refresh();
+		}
+		for (const session of sessions) await session.refresh();
+
+		expect(sessions.map((session) => session.percent)).toEqual(["30%", "30%", "30%"]);
+		expect(endpoint.requests).toHaveLength(2);
+	});
+
+	test("/usage requests new numbers even when the saved ones are recent", async () => {
+		const endpoint = claudeEndpoint(17);
+		const [first, second] = await openSessions(2);
+		await first?.refresh();
+
+		advanceTo(1_000);
+		endpoint.utilization = 30;
+		await first?.usage();
+		expect(first?.percent).toBe("30%");
+		expect(first?.pi.notifications).toEqual([{ message: "Usage refreshed", type: "info" }]);
+		expect(endpoint.requests).toHaveLength(2);
+
+		await second?.refresh();
+		expect(second?.percent).toBe("30%");
+		expect(endpoint.requests).toHaveLength(2);
+	});
+
+	test("/usage says so when the request fails, and keeps the last numbers", async () => {
+		const endpoint = claudeEndpoint(17);
+		const [session] = await openSessions(1);
+		await session?.refresh();
+
+		advanceTo(1_000);
+		endpoint.status = 429;
+		await session?.usage();
+
+		expect(session?.percent).toBe("17%");
+		expect(session?.pi.notifications).toEqual([{ message: "Could not refresh usage", type: "warning" }]);
+	});
+
+	test("all sessions back off together while rate limited", async () => {
+		const endpoint = claudeEndpoint(17);
+		const sessions = await openSessions(3);
+		const requestsAt = async (minute: number) => {
+			const before = endpoint.requests.length;
+			for (const early of [1, 0]) {
+				advanceTo(minute * MINUTE - early);
+				for (const session of sessions) await session.refresh();
+				if (early) expect(endpoint.requests).toHaveLength(before);
+			}
+			return endpoint.requests.length - before;
+		};
+		await sessions[0]?.refresh();
+
+		endpoint.status = 429;
+		// Then pauses of 5, 10, 15, and 15 minutes, with one request after each.
+		for (const minute of [2, 7, 17, 32, 47]) expect(await requestsAt(minute)).toBe(1);
+		expect(sessions.map((session) => session.percent)).toEqual(["17%", "17%", "17%"]);
+
+		endpoint.status = 200;
+		endpoint.utilization = 30;
+		expect(await requestsAt(62)).toBe(1);
+		expect(sessions.map((session) => session.percent)).toEqual(["30%", "30%", "30%"]);
+		// Back to normal.
+		expect(await requestsAt(64)).toBe(1);
+	});
+
+	test("waits for Retry-After when it is longer", async () => {
+		const endpoint = claudeEndpoint(17);
+		const [session] = await openSessions(1);
+		endpoint.status = 429;
+		endpoint.headers = { "retry-after": "1800" };
+		await session?.refresh();
+
+		advanceTo(30 * MINUTE - 1);
+		await session?.refresh();
+		expect(endpoint.requests).toHaveLength(1);
+
+		advanceTo(30 * MINUTE);
+		await session?.refresh();
+		expect(endpoint.requests).toHaveLength(2);
+	});
+
+	test("retries other failures after a minute", async () => {
+		const endpoint = claudeEndpoint(17);
+		const [first, second] = await openSessions(2);
+		endpoint.status = 503;
+		await first?.refresh();
+		expect(first?.pi.row).toBe("claude claude-sonnet-4-5 · usage n/a");
+
+		advanceTo(MINUTE - 1);
+		await second?.refresh();
+		expect(endpoint.requests).toHaveLength(1);
+
+		advanceTo(MINUTE);
+		endpoint.status = 200;
+		await second?.refresh();
+		expect(second?.percent).toBe("17%");
+		expect(endpoint.requests).toHaveLength(2);
+	});
+});
+
+describe("Claude usage lock", () => {
+	test("only one session requests when all refresh at once", async () => {
+		// File timestamps come from the real clock, so tests that contend for the lock use it too.
+		setSystemTime();
+		const endpoint = claudeEndpoint(30);
+		endpoint.delayMs = 20;
+		const sessions = await openSessions(6);
+
+		await Promise.all(sessions.map((session) => session.refresh()));
+		for (const session of sessions) await session.refresh();
+
+		expect(sessions.map((session) => session.percent)).toEqual(Array(6).fill("30%"));
+		expect(endpoint.requests).toHaveLength(1);
+	});
+
+	test("only one session renews an expired login", async () => {
+		setSystemTime();
+		await writeCredentials(Date.now() - 1_000);
+		const requests = mockFetch({
+			[CLAUDE_TOKEN]: async () => {
+				await Bun.sleep(20);
+				return json({ access_token: "new-access", refresh_token: "new-refresh", expires_in: 28_800 });
+			},
+			[CLAUDE_USAGE]: () => json({ five_hour: { utilization: 30, resets_at: null } }),
+		});
+		const sessions = await openSessions(6);
+
+		await Promise.all(sessions.map((session, index) => (index % 2 ? session.usageAll() : session.refresh())));
+		for (const session of sessions) await session.refresh();
+
+		expect(sessions.map((session) => session.percent)).toEqual(Array(6).fill("30%"));
+		expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(1);
+		expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(1);
+	});
+
+	test("a failed renewal also backs off across sessions instead of retrying on every tick", async () => {
+		await writeCredentials(NOW.getTime() - 1_000);
+		const requests = mockFetch({ [CLAUDE_TOKEN]: () => json({}, { status: 503 }) });
+		const sessions = await openSessions(3);
+		for (const session of sessions) await session.refresh();
+		advanceTo(5_000);
+		for (const session of sessions) await session.refresh();
+		expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(1);
+		advanceTo(MINUTE);
+		await sessions[1]?.refresh();
+		expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(2);
+	});
+
+	test("/usage waits for a request that another session is already making", async () => {
+		setSystemTime();
+		const endpoint = claudeEndpoint(30);
+		endpoint.delayMs = 50;
+		const [first, second] = await openSessions(2);
+
+		const automatic = first?.refresh();
+		while (endpoint.requests.length === 0) await Bun.sleep(1);
+		await second?.usage();
+		await automatic;
+
+		expect(second?.percent).toBe("30%");
+		expect(second?.pi.notifications).toEqual([{ message: "Usage refreshed", type: "info" }]);
+		expect(endpoint.requests).toHaveLength(1);
+	});
+
+	test("takes over a lock only after its session must have died", async () => {
+		process.env.CLAUDE_CODE_OAUTH_TOKEN = "test-login";
+		let requestLock: string | undefined;
+		let utilization = 17;
+		const requests = mockFetch({
+			[CLAUDE_USAGE]: async () => {
+				requestLock = (await readdir(AGENT_DIR)).find((file) => file.endsWith(".lock"));
+				return json({ five_hour: { utilization } });
+			},
+		});
+		const [session] = await openSessions(1);
+		await session?.refresh();
+		expect(requestLock).toBeDefined();
+		const lock = join(AGENT_DIR, requestLock!);
+		await mkdir(lock);
+		const marker = join(lock, "owner-another-session");
+		await writeFile(marker, "");
+		const lockedAt = (ms: number) => utimes(marker, new Date(NOW.getTime() + ms), new Date(NOW.getTime() + ms));
+
+		advanceTo(10 * MINUTE);
+		utilization = 30;
+		await lockedAt(9 * MINUTE + 1);
+		await session?.refresh();
+		expect(session?.percent).toBe("17%");
+		expect(requests).toHaveLength(1);
+
+		await lockedAt(9 * MINUTE);
+		await session?.refresh();
+		expect(session?.percent).toBe("30%");
+		// No lock or temporary file stays behind.
+		expect(await readdir(AGENT_DIR)).toEqual(["usage-cache.json"]);
+	});
+});
+
+describe("saved Claude usage", () => {
+	test("is kept apart for different logins", async () => {
+		const requests = mockFetch({
+			[CLAUDE_USAGE]: (request) => {
+				const utilization = request.headers.get("authorization") === "Bearer work" ? 64 : 17;
+				return json({ five_hour: { utilization, resets_at: null } });
+			},
+		});
+		const [work, personal] = await openSessions(2);
+
+		for (let round = 0; round < 2; round++) {
+			process.env.CLAUDE_CODE_OAUTH_TOKEN = "work";
+			await work?.refresh();
+			process.env.CLAUDE_CODE_OAUTH_TOKEN = "personal";
+			await personal?.refresh();
+		}
+
+		expect([work?.percent, personal?.percent]).toEqual(["64%", "17%"]);
+		expect(requests).toHaveLength(2);
+	});
+
+	test("holds no credentials and is private to the user", async () => {
+		claudeEndpoint(17);
+		const [session] = await openSessions(1);
+		await session?.refresh();
+
+		const [name = ""] = await readdir(AGENT_DIR);
+		const path = join(AGENT_DIR, name);
+		expect(name).toBe("usage-cache.json");
+		expect(await readFile(path, "utf8")).not.toContain("env-token");
+		expect((await stat(path)).mode & 0o777).toBe(0o600);
+	});
+
+	test("is not shown by a new session once it is older than a five-hour window", async () => {
+		const endpoint = claudeEndpoint(17);
+		const [first] = await openSessions(1);
+		await first?.refresh();
+		endpoint.status = 503;
+
+		advanceTo(5 * HOUR);
+		const [recent] = await openSessions(1);
+		await recent?.refresh();
+		expect(recent?.percent).toBe("17%");
+
+		advanceTo(5 * HOUR + MINUTE);
+		const [late] = await openSessions(1);
+		await late?.refresh();
+		expect(late?.pi.row).toBe("claude claude-sonnet-4-5 · usage n/a");
+	});
+
+	test("falls back to the session's own copy when it can't be written", async () => {
+		await rm(AGENT_DIR, { recursive: true });
+		const endpoint = claudeEndpoint(17);
+		const [session] = await openSessions(1);
+
+		await session?.refresh();
+		advanceTo(2 * MINUTE - 1);
+		await session?.refresh();
+		expect(session?.percent).toBe("17%");
+		expect(endpoint.requests).toHaveLength(1);
+
+		advanceTo(2 * MINUTE);
+		await session?.refresh();
+		expect(endpoint.requests).toHaveLength(2);
 	});
 });
