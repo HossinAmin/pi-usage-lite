@@ -4,6 +4,8 @@ All notable changes to pi-usage-lite are documented here. This project follows [
 
 ## [Unreleased]
 
+## [1.1.0]
+
 ### Changed
 
 - All supported providers share one private `usage-cache.json` across Pi sessions. Sessions on the same account pick up updates within about five seconds, even when using different models.

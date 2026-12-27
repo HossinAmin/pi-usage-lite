@@ -1,6 +1,6 @@
 {
   "name": "pi-usage-lite",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A minimal Pi Coding Agent extension that shows Claude, Codex, Kimi, and OpenCode Zen usage limits in a row below the editor.",
   "type": "module",
   "types": "./src/index.ts",

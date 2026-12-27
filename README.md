@@ -32,7 +32,7 @@ Then restart Pi or run:
 To pin a specific version, use an exact npm version:
 
 ```bash
-pi install npm:pi-usage-lite@1.0.0
+pi install npm:pi-usage-lite@1.1.0
 ```
 
 ## Features
