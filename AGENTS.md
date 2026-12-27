@@ -44,8 +44,9 @@ bun pm pkg set version=<next-version>
 
 Merging into `main` triggers the release workflow, which typechecks the extension, publishes it to npm through trusted publishing, and creates the matching `v<version>` tag and GitHub Release.
 
-## Provider display conventions
+## Provider conventions
 
+- Keep synchronization provider- and model-agnostic. Register new providers in `USAGE_PROVIDERS` and cover them in `tests/shared.test.ts`. Use the common store, request coordination, timer, and commands rather than adding provider-specific caches or polling loops.
 - Render usage with `setWidget(..., { placement: "belowEditor" })` so it gets a dedicated row without replacing Pi's footer. Do not use `setStatus()`, which Pi combines with other extension statuses on one footer row.
 - Quota-window providers use the shared format: label, progress bar, used percentage, reset countdown.
 - Kimi must use progress bars like Codex and Claude, not `used/limit` text.

@@ -107,6 +107,24 @@ describe("Kimi for Coding", () => {
 		expect(pi.row).toBe("kimi kimi-k2 · wk [█░░░░░░░] 10% ↻2d21h");
 	});
 
+	test("a missing window follows the account across sessions but never follows a login switch", async () => {
+		let session: { used_ratio: number; reset_time: string } | undefined = { used_ratio: 0.42, reset_time: inFuture(HOUR) };
+		mockFetch({
+			[KIMI_USAGES]: () => json({ usages: { limit_5h: session, limit_7d: { used_ratio: 0.1 } } }),
+		});
+		await (await loadExtension()).emit("model_select", kimiContext().ctx);
+		session = undefined;
+		advanceTo(MINUTE);
+		const extension = await loadExtension();
+		const login = { apiKey: "kimi-key" };
+		const pi = kimiContext(login);
+		await extension.emit("model_select", pi.ctx);
+		expect(pi.row).toContain("42% ↻59m");
+		login.apiKey = "another-login";
+		await extension.emit("model_select", pi.ctx);
+		expect(pi.row).toBe("kimi kimi-k2 · wk [█░░░░░░░] 10% ↻?");
+	});
+
 	test("shows 'usage n/a' without credentials and makes no request", async () => {
 		const requests = mockFetch({});
 		const extension = await loadExtension();
