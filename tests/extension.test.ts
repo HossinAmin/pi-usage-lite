@@ -247,6 +247,283 @@ describe("refresh timers", () => {
 		await idle.emit("session_shutdown", pi.ctx);
 	});
 
+	const CODEX_USAGES = "https://chatgpt.com/backend-api/wham/usage";
+	const ZEN_CREDITS = "https://api.opencode.ai/v1/credits";
+	const registryProviders = [
+		{ provider: "kimi-coding", url: KIMI_USAGES, auth: { apiKey: "kimi-key" }, body: { usages: { limit_7d: { used_ratio: 0.42 } } } },
+		{
+			provider: "openai-codex",
+			url: CODEX_USAGES,
+			auth: { apiKey: codexToken("account", "member") },
+			body: { rate_limit: { primary_window: { used_percent: 42 } } },
+		},
+		{
+			provider: "opencode",
+			url: ZEN_CREDITS,
+			auth: { apiKey: "zen-key" },
+			body: { data: { total_credits: 100, used_credits: 42 } },
+		},
+	];
+
+	for (const { provider, url, auth, body } of registryProviders) {
+		test(`${provider}: ticks look up the login only when usage is due`, async () => {
+			const timers = fakeTimers();
+			const requests = mockFetch({ [url]: () => json(body) });
+			const extension = await loadExtension();
+			const pi = createContext({ provider, auth: { [provider]: auth } });
+			const lookups = spyOn(pi.ctx.modelRegistry, "getProviderAuth");
+			await extension.emit("session_start", pi.ctx);
+
+			for (let ms = 5_000; ms < MINUTE; ms += 5_000) {
+				advanceTo(ms);
+				await timers.tick(5_000);
+			}
+			expect(lookups).toHaveBeenCalledTimes(1);
+			expect(pi.row).toContain("42%");
+
+			advanceTo(MINUTE);
+			await timers.tick(5_000);
+			expect(lookups).toHaveBeenCalledTimes(2);
+			expect(requests).toHaveLength(2);
+		});
+	}
+
+	test("failing login lookups back off on ticks, but model changes and /usage try right away", async () => {
+		const timers = fakeTimers();
+		mockFetch({ [KIMI_USAGES]: kimiUsage });
+		const extension = await loadExtension();
+		const pi = kimiContext();
+		const lookups = spyOn(pi.ctx.modelRegistry, "getProviderAuth").mockRejectedValue(new Error("renewal failed"));
+		await extension.emit("session_start", pi.ctx);
+		expect(pi.row).toBe("kimi kimi-k2 · usage n/a");
+
+		const minutes: number[] = [];
+		for (let ms = 5_000; ms <= 50 * MINUTE; ms += 5_000) {
+			advanceTo(ms);
+			const before = lookups.mock.calls.length;
+			await timers.tick(5_000);
+			if (lookups.mock.calls.length > before) minutes.push(ms / MINUTE);
+		}
+		// Pauses of 1, 2, 4, 8, then 15 minutes.
+		expect(minutes).toEqual([1, 3, 7, 15, 30, 45]);
+
+		const before = lookups.mock.calls.length;
+		await extension.emit("model_select", pi.ctx);
+		await extension.command("usage", pi.ctx);
+		expect(lookups).toHaveBeenCalledTimes(before + 2);
+		lookups.mockResolvedValue({ auth: { apiKey: "kimi-key" } } as never);
+		await extension.command("usage", pi.ctx);
+		expect(pi.row).toContain("42%");
+	});
+
+	test("a slow login lookup is never overlapped by ticks or commands", async () => {
+		const timers = fakeTimers();
+		mockFetch({ [KIMI_USAGES]: kimiUsage });
+		const extension = await loadExtension();
+		const pi = kimiContext();
+		const gate = Promise.withResolvers<void>();
+		let running = 0;
+		let most = 0;
+		const lookups = spyOn(pi.ctx.modelRegistry, "getProviderAuth").mockImplementation((async () => {
+			most = Math.max(most, ++running);
+			await gate.promise;
+			running--;
+			return { auth: { apiKey: "kimi-key" } };
+		}) as never);
+		const starting = extension.emit("session_start", pi.ctx);
+		const waiting = [timers.tick(5_000), timers.tick(5_000), extension.emit("agent_settled", pi.ctx)];
+		waiting.push(extension.command("usage", pi.ctx), extension.command("usage-all", pi.ctx));
+		await Bun.sleep(20);
+		// Only Kimi is slow here. /usage-all also looks up the other two providers once each.
+		const kimiLookups = () => lookups.mock.calls.filter(([id]) => id === "kimi-coding");
+		expect(kimiLookups()).toHaveLength(1);
+		gate.resolve();
+		await Promise.all([starting, ...waiting]);
+		// The first lookup, /usage and /usage-all, one after the other.
+		expect(kimiLookups()).toHaveLength(3);
+		expect(most).toBeLessThanOrEqual(3); // One per provider.
+		expect(pi.row).toContain("42%");
+	});
+
+	test("an idle session notices a changed login within two minutes even if others keep usage fresh", async () => {
+		const timers = fakeTimers();
+		mockFetch({ [KIMI_USAGES]: kimiUsage });
+		const [idle, active] = [await loadExtension(), await loadExtension()];
+		const login: { apiKey?: string } = { apiKey: "kimi-key" };
+		const pi = createContext({ provider: "kimi-coding", auth: { "kimi-coding": login } });
+		const lookups = spyOn(pi.ctx.modelRegistry, "getProviderAuth");
+		await idle.emit("session_start", pi.ctx);
+		login.apiKey = undefined;
+		for (let ms = 5_000; ms < 2 * MINUTE; ms += 5_000) {
+			advanceTo(ms);
+			if (ms % 30_000 === 0) await active.command("usage", kimiContext().ctx);
+			await timers.tick(5_000);
+		}
+		expect(lookups).toHaveBeenCalledTimes(1);
+		advanceTo(2 * MINUTE);
+		await timers.tick(5_000);
+		expect(pi.row).toContain("usage n/a");
+	});
+
+	test("a tick waiting for another session shows its result without another login lookup", async () => {
+		const timers = fakeTimers();
+		const request = pendingKimiRequest();
+		const [first, second] = [await loadExtension(), await loadExtension()];
+		const slow = first.emit("agent_settled", kimiContext().ctx);
+		await request.started;
+		const pi = kimiContext();
+		const lookups = spyOn(pi.ctx.modelRegistry, "getProviderAuth");
+		await second.emit("session_start", pi.ctx);
+		advanceTo(5_000);
+		await timers.tick(5_000);
+		expect(pi.row).toBe("kimi kimi-k2 · usage n/a");
+		request.answer();
+		await slow;
+		advanceTo(10_000);
+		await timers.tick(5_000);
+		expect(pi.row).toContain("42%");
+		expect(lookups).toHaveBeenCalledTimes(1);
+	});
+
+	test("a slow refresh of the previous login can't repaint the row or misdirect the timer after /usage", async () => {
+		const timers = fakeTimers();
+		const started = Promise.withResolvers<void>();
+		const delayed = Promise.withResolvers<Response>();
+		mockFetch({
+			[ZEN_CREDITS]: (request) => {
+				if (request.headers.get("authorization") !== "Bearer first") {
+					return json({ data: { total_credits: 100, used_credits: 71 } });
+				}
+				started.resolve();
+				return delayed.promise;
+			},
+		});
+		const login = { apiKey: "first" };
+		const pi = createContext({ provider: "opencode", auth: { opencode: login } });
+		const extension = await loadExtension();
+		const slow = extension.emit("session_start", pi.ctx);
+		await started.promise;
+		login.apiKey = "second";
+		await extension.command("usage", pi.ctx);
+		delayed.resolve(json({ data: { total_credits: 100, used_credits: 17 } }));
+		await slow;
+		expect(pi.row).toContain("71% used");
+		await timers.tick(5_000);
+		expect(pi.row).toContain("71% used");
+	});
+
+	describe("/usage-all after a login change without a model change", () => {
+		/** A Kimi session showing 17% for the first login. The second one is at 72%. */
+		async function openSession() {
+			const timers = fakeTimers();
+			const requests = mockFetch({
+				[KIMI_USAGES]: (request) => {
+					const first = request.headers.get("authorization") === "Bearer first";
+					return json({ usages: { limit_7d: { used_ratio: first ? 0.17 : 0.72 } } });
+				},
+			});
+			const login: { apiKey?: string } = { apiKey: "first" };
+			const pi = createContext({ provider: "kimi-coding", auth: { "kimi-coding": login } });
+			const spy = spyOn(pi.ctx.modelRegistry, "getProviderAuth");
+			const lookups = () => spy.mock.calls.filter(([id]) => id === "kimi-coding").length;
+			const extension = await loadExtension();
+			await extension.emit("session_start", pi.ctx);
+			expect(pi.row).toContain("17%");
+			advanceTo(1_000);
+			return { timers, requests, login, pi, spy, lookups, extension };
+		}
+
+		test("a switch updates the row and the timer without extra lookups or requests", async () => {
+			const { timers, requests, login, pi, lookups, extension } = await openSession();
+			login.apiKey = "second";
+			await extension.command("usage-all", pi.ctx);
+			expect(pi.notifications.at(-1)?.message).toContain("72%");
+			expect(pi.row).toContain("72%");
+
+			advanceTo(5_000);
+			await timers.tick(5_000);
+			expect(pi.row).toContain("72%");
+			expect(lookups()).toBe(2);
+			expect(requests).toHaveLength(2);
+		});
+
+		for (const reason of ["logout", "failed lookup"]) {
+			test(`a ${reason} clears the old account`, async () => {
+				const { timers, requests, login, pi, spy, lookups, extension } = await openSession();
+				if (reason === "logout") login.apiKey = undefined;
+				else spy.mockRejectedValue(new Error("renewal failed"));
+				await extension.command("usage-all", pi.ctx);
+				expect(pi.row).toContain("usage n/a");
+
+				advanceTo(5_000);
+				await timers.tick(5_000);
+				expect(pi.row).toContain("usage n/a");
+				expect(lookups()).toBe(2);
+				expect(requests).toHaveLength(1);
+			});
+		}
+
+		test("a tick during the command joins it instead of showing the old account", async () => {
+			const { timers, login, pi, spy, lookups, extension } = await openSession();
+			const gate = Promise.withResolvers<void>();
+			spy.mockImplementation((async (id: string) => {
+				await gate.promise;
+				return id === "kimi-coding" ? { auth: login } : undefined;
+			}) as never);
+			login.apiKey = "second";
+			const command = extension.command("usage-all", pi.ctx);
+			advanceTo(5_000);
+			const tick = timers.tick(5_000);
+			await Bun.sleep(20);
+			gate.resolve();
+			await Promise.all([command, tick]);
+			expect(pi.row).toContain("72%");
+			expect(lookups()).toBe(2);
+		});
+
+		for (const [change, percent] of [["switch", "72%"], ["logout", "usage n/a"]] as const) {
+			test(`an older refresh finishing after a ${change} can't bring the old account back`, async () => {
+				const { timers, login, pi, extension } = await openSession();
+				const started = Promise.withResolvers<void>();
+				const delayed = Promise.withResolvers<Response>();
+				mockFetch({
+					[KIMI_USAGES]: (request) => {
+						if (request.headers.get("authorization") !== "Bearer first") {
+							return json({ usages: { limit_7d: { used_ratio: 0.72 } } });
+						}
+						started.resolve();
+						return delayed.promise;
+					},
+				});
+				advanceTo(MINUTE);
+				const slow = extension.emit("agent_settled", pi.ctx);
+				await started.promise;
+				login.apiKey = change === "switch" ? "second" : undefined;
+				await extension.command("usage-all", pi.ctx);
+				delayed.resolve(json({ usages: { limit_7d: { used_ratio: 0.18 } } }));
+				await slow;
+				expect(pi.row).toContain(percent);
+				advanceTo(MINUTE + 5_000);
+				await timers.tick(5_000);
+				expect(pi.row).toContain(percent);
+			});
+		}
+
+		test("a model change during the command keeps the new model's row but still reports the plan", async () => {
+			const { login, pi, extension } = await openSession();
+			const request = pendingKimiRequest();
+			login.apiKey = "second";
+			const command = extension.command("usage-all", pi.ctx);
+			await request.started;
+			pi.selectModel("anthropic", "claude-opus");
+			await extension.emit("model_select", pi.ctx);
+			request.answer();
+			await command;
+			expect(pi.row).toBeUndefined();
+			expect(pi.notifications.at(-1)?.message).toContain("kimi: 5h");
+		});
+	});
+
 	test("stop when the session ends during its first refresh", async () => {
 		const timers = fakeTimers();
 		const request = pendingKimiRequest();

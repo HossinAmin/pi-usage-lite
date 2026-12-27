@@ -66,6 +66,64 @@ describe("OpenCode Zen", () => {
 		expect(requestsTo(requests, ZEN_SERVER)).toHaveLength(2);
 	});
 
+	describe("when the credits API is rate limited", () => {
+		/** Credits ask for a 30-minute pause until `limited` is cleared. */
+		function limitedCredits(dashboard: () => Response) {
+			process.env.OPENCODE_ZEN_WORKSPACE_ID = "wrk_test";
+			process.env.OPENCODE_ZEN_AUTH_COOKIE = "cookie-value";
+			const state = { limited: true, requests: [] as Request[] };
+			state.requests = mockFetch({
+				[ZEN_CREDITS]: () =>
+					state.limited
+						? json({}, { status: 429, headers: { "retry-after": "1800" } })
+						: json({ data: { total_credits: 100, used_credits: 25 } }),
+				[ZEN_SERVER]: dashboard,
+			});
+			return state;
+		}
+
+		test("uses the dashboard, and every session leaves the credits API alone until Retry-After", async () => {
+			let balance = 100000000;
+			const state = limitedCredits(() => text(`{balance: ${balance}}`));
+			const [first, second] = [await loadExtension(), await loadExtension()];
+			const pi = zenContext("zen-key");
+			await first.emit("model_select", pi.ctx);
+			expect(pi.row).toContain("balance $1.00");
+
+			balance = 200000000;
+			advanceTo(MINUTE);
+			await second.emit("model_select", pi.ctx);
+			expect(pi.row).toContain("balance $2.00");
+			advanceTo(30 * MINUTE - 1);
+			await second.command("usage", pi.ctx);
+			expect(pi.notifications.at(-1)?.type).toBe("info");
+			expect(requestsTo(state.requests, ZEN_CREDITS)).toHaveLength(1);
+
+			state.limited = false;
+			advanceTo(32 * MINUTE);
+			await first.emit("agent_settled", pi.ctx);
+			expect(requestsTo(state.requests, ZEN_CREDITS)).toHaveLength(2);
+			expect(pi.row).toContain("25% used");
+		});
+
+		test("pauses the account until Retry-After if the dashboard fails too", async () => {
+			const state = limitedCredits(() => new Response("unavailable", { status: 503 }));
+			const [first, second] = [await loadExtension(), await loadExtension()];
+			const pi = zenContext("zen-key");
+			await first.emit("model_select", pi.ctx);
+			expect(pi.row).toContain("usage n/a");
+			const before = state.requests.length;
+
+			advanceTo(30 * MINUTE - 1);
+			await second.emit("model_select", pi.ctx);
+			expect(state.requests).toHaveLength(before);
+			// A failed manual attempt tries the dashboard only and keeps the deadline.
+			await second.command("usage", pi.ctx);
+			expect(pi.notifications.at(-1)?.type).toBe("warning");
+			expect(requestsTo(state.requests, ZEN_CREDITS)).toHaveLength(1);
+		});
+	});
+
 	test("the fallback balance is shared only within the same workspace", async () => {
 		process.env.OPENCODE_ZEN_AUTH_COOKIE = "test-cookie";
 		process.env.OPENCODE_ZEN_WORKSPACE_ID = "test-workspace-a";

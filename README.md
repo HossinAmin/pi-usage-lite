@@ -70,7 +70,9 @@ Provider data is shown only when Pi has compatible credentials configured.
 
 Sessions using the same Pi agent directory share one `usage-cache.json` file. Readings are kept separate by provider and account, not by model. When usage is due, one session requests it and the others pick up the result on their next five-second check. Kimi, Codex and Zen refresh about once a minute; Claude refreshes about every two minutes.
 
-Different accounts can fetch in parallel. Codex readings are also separated by workspace member. A short write lock protects the file while each session merges its update. If the agent directory is unwritable, sessions can still use their own in-memory readings.
+For Claude, every five-second check also reads the local login, so login changes show up right away. For Kimi, Codex and Zen, resolving the login through Pi can run a key command or renew a token. Most of their checks therefore read only the shared file, and an idle session looks up the login only when usage is due, or every two minutes to notice a login change. Failed lookups are retried after 1, 2, 4, 8, then 15 minutes. Commands and model changes always check the login right away, as do finished agent runs unless a refresh is already in progress.
+
+Different accounts can fetch in parallel. Codex readings are also separated by workspace member. They survive token renewal only if the token contains a stable member ID; without one, each new token counts as a new login. Kimi OAuth and Claude logins come without a reliable account ID, so a token renewed outside this extension always counts as a new login. In these cases the previous numbers and any rate-limit pause are not carried over, rather than risk showing another account's usage. A short write lock protects the file while each session merges its update. If the agent directory is unwritable, sessions can still use their own in-memory readings.
 
 The cache is limited to 256 KiB, with no account limit. If an update would exceed that size, the least recently checked accounts are removed first. A single reading too large to fit stays local. If the file is already oversized, Pi skips it and rebuilds it on the next write.
 
@@ -78,17 +80,17 @@ The cache is limited to 256 KiB, with no account limit. If an update would excee
 
 ### `/usage`
 
-Requests fresh usage for the active provider, bypassing the usual interval. If another session is already fetching the same account, the command waits for that result instead of duplicating the request. It reports failures without adding anything to the row.
+Requests fresh usage for the active provider, bypassing the usual interval. If another session is already fetching the same account, the command waits for that result instead of duplicating the request, for up to 45 seconds if that session is known to be running and 15 seconds otherwise. It reports failures without adding anything to the row.
 
 ### `/usage-all`
 
-Shows connected plans in a notification, using the shared readings and refreshing those that are due. Providers whose last request failed are omitted.
+Shows connected plans in a notification, using the shared readings and refreshing those that are due. Providers whose last request failed are omitted. The active provider's row is updated too, or cleared to `usage n/a` if you have signed out.
 
 ## OpenCode Zen dashboard fallback
 
 The extension first tries OpenCode's official credits API using Pi's configured `opencode` provider credentials. Credit information is displayed numerically, without a quota bar.
 
-If that API is unavailable, it can use an optional dashboard configuration. Create this file only if you need the fallback:
+If that API is unavailable or rate limited, it can use an optional dashboard configuration. During a rate limit, only the dashboard is contacted until the pause ends. Create this file only if you need the fallback:
 
 ```text
 ~/.pi/agent/usage-zen.json
@@ -123,6 +125,7 @@ export OPENCODE_ZEN_AUTH_COOKIE="your-open-code-auth-cookie"
 - This repository does not contain provider API keys, OAuth tokens, cookies, or workspace credentials.
 - At runtime, the extension reads credentials from Pi's provider authentication, supported environment variables, Claude Code's OAuth configuration, or the optional local configuration files described above.
 - Credentials are used only to request usage information from their corresponding provider endpoints.
+- An expired Claude login is renewed in Claude Code's credential file, keeping its other contents. If that directory is read-only, the login is used until it expires but never renewed.
 - The shared file (`~/.pi/agent/usage-cache.json` by default) contains display values, reset times, refresh metadata and opaque account fingerprints. It does not store credentials, raw account IDs or full API responses. It is created with mode `0600`.
 - Like every Pi extension, this extension runs with your operating-system user permissions. Review the source before installing it.
 - The OpenCode dashboard fallback relies on web-session cookies and undocumented page/server behavior. It is more fragile than the official credits API and may stop working after an OpenCode deployment.
@@ -131,7 +134,7 @@ export OPENCODE_ZEN_AUTH_COOKIE="your-open-code-auth-cookie"
 
 - The extension registers `/usage`. Do not load it alongside another extension that registers the same command.
 - Usage endpoints and response formats are provider-controlled, and some are undocumented. They may change without notice.
-- After a rate limit (HTTP 429), automatic requests for that account pause across sessions for 5, 10, then 15 minutes, or longer if the server asks. Other accounts are unaffected. `/usage` still tries right away, but a failed manual request does not shorten the pause.
+- After a rate limit (HTTP 429), automatic requests for that account pause across sessions for 5, 10, then 15 minutes, or longer if the server asks. Other accounts are unaffected. `/usage` still tries right away, but a failed manual request does not shorten the pause. The same pauses apply when renewing a Claude login is rate limited; if the renewal is rejected, retries wait 15 minutes or until you sign in again.
 - The extension uses Pi's widget API below the editor and does not replace Pi's built-in footer renderer.
 - This project is not affiliated with Pi, OpenAI, Anthropic, Moonshot AI, Kimi, or OpenCode.
 
@@ -139,7 +142,7 @@ export OPENCODE_ZEN_AUTH_COOKIE="your-open-code-auth-cookie"
 
 The extension source is [`src/index.ts`](./src/index.ts).
 
-To add a provider, register a `UsageProvider` in `USAGE_PROVIDERS`. Its `connect` method resolves the login and returns identity inputs plus a `fetch` function. Use `usageRequest` for HTTP and return only quota windows (with absolute reset times) or display text for credits. The common layer handles account fingerprinting, storage, locks, retries, timers and both commands. Override `refreshMs` only if the provider needs a different interval. Add the provider to the shared behavior tests in [`tests/shared.test.ts`](./tests/shared.test.ts).
+To add a provider, register a `UsageProvider` in `USAGE_PROVIDERS`. Its `connect` method resolves the login and returns identity inputs plus a `fetch` function. Use `usageRequest` for HTTP and return only quota windows (with absolute reset times) or display text for credits. The common layer handles account fingerprinting, storage, locks, retries, timers and both commands. Override `refreshMs` only if the provider needs a different interval, and set `cheapConnect` only if `connect` does nothing but read local files or variables. Use an account ID as the identity only if the login itself contains one; otherwise use the credential. Add the provider to the shared behavior tests in [`tests/shared.test.ts`](./tests/shared.test.ts).
 
 Useful local commands:
 

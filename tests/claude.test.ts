@@ -1,5 +1,5 @@
-import { describe, expect, setSystemTime, test } from "bun:test";
-import { mkdir, readFile, readdir, readlink, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { chmod, mkdir, readFile, readdir, readlink, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	AGENT_DIR,
@@ -166,6 +166,104 @@ describe("Claude Code Bridge", () => {
 			expect(pi.notifications.at(-1)?.type).toBe("warning");
 		});
 	}
+
+	test("keeps unrelated credential changes made during a renewal", async () => {
+		await writeCredentials(NOW.getTime() - 1_000);
+		mockFetch({
+			[CLAUDE_TOKEN]: async () => {
+				const credentials = await readCredentials();
+				credentials.claudeAiOauth.subscriptionType = "max";
+				credentials.mcpOAuth = { server: { accessToken: "mcp-token" } };
+				await writeFile(CREDENTIALS, JSON.stringify(credentials));
+				return json({ access_token: "rotated", refresh_token: "rotated-refresh", expires_in: 28_800 });
+			},
+			[CLAUDE_USAGE]: usageWindows,
+		});
+		const pi = claudeContext();
+		await (await loadExtension()).emit("model_select", pi.ctx);
+
+		expect(pi.row).toContain("23%");
+		expect(await readCredentials()).toEqual({
+			claudeAiOauth: {
+				accessToken: "rotated",
+				refreshToken: "rotated-refresh",
+				expiresAt: NOW.getTime() + 28_800_000,
+				scopes: ["user:inference", "user:profile"],
+				subscriptionType: "max",
+			},
+			mcpOAuth: { server: { accessToken: "mcp-token" } },
+		});
+		expect(await readdir(CLAUDE_CONFIG_DIR)).toEqual([".credentials.json"]);
+	});
+
+	test("waits out a half-written credential file instead of losing the renewed login", async () => {
+		await writeCredentials(NOW.getTime() - 1_000);
+		const complete = await readFile(CREDENTIALS, "utf8");
+		let finished: Promise<void> | undefined;
+		mockFetch({
+			[CLAUDE_TOKEN]: async () => {
+				await writeFile(CREDENTIALS, complete.slice(0, 20));
+				finished = Bun.sleep(40).then(() => writeFile(CREDENTIALS, complete));
+				return json({ access_token: "rotated", refresh_token: "rotated-refresh", expires_in: 28_800 });
+			},
+			[CLAUDE_USAGE]: usageWindows,
+		});
+		const pi = claudeContext();
+		await (await loadExtension()).emit("model_select", pi.ctx);
+		await finished;
+		expect(pi.row).toContain("23%");
+		expect((await readCredentials()).claudeAiOauth.refreshToken).toBe("rotated-refresh");
+	});
+
+	for (const [change, login] of [
+		["renewal by Claude Code", { accessToken: "theirs", refreshToken: "their-refresh" }],
+		["logout that keeps the file", undefined],
+	] as const) {
+		test(`does not overwrite a concurrent ${change}`, async () => {
+			await writeCredentials(NOW.getTime() - 1_000);
+			const replacement = JSON.stringify({ claudeAiOauth: login, mcpOAuth: {} });
+			mockFetch({
+				[CLAUDE_TOKEN]: async () => {
+					await writeFile(CREDENTIALS, replacement);
+					return json({ access_token: "rotated", refresh_token: "rotated-refresh", expires_in: 28_800 });
+				},
+				[CLAUDE_USAGE]: usageWindows,
+			});
+			const pi = claudeContext();
+			await (await loadExtension()).emit("model_select", pi.ctx);
+			expect(await readFile(CREDENTIALS, "utf8")).toBe(replacement);
+			expect(pi.row).toContain("usage n/a");
+		});
+	}
+
+	// Permissions don't stop root.
+	test.skipIf(process.getuid?.() === 0)("uses a read-only login until it expires, but never renews it", async () => {
+		await writeCredentials(NOW.getTime() + 4 * MINUTE);
+		const requests = mockFetch({
+			[CLAUDE_TOKEN]: () => json({ access_token: "rotated", refresh_token: "rotated-refresh", expires_in: 28_800 }),
+			[CLAUDE_USAGE]: usageWindows,
+		});
+		const [first, second] = [await loadExtension(), await loadExtension()];
+		const pi = claudeContext();
+		await chmod(CLAUDE_CONFIG_DIR, 0o500);
+		try {
+			// Sessions still coordinate, through the agent directory.
+			await Promise.all([first.emit("model_select", pi.ctx), second.emit("model_select", claudeContext().ctx)]);
+			expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(1);
+			await first.command("usage", pi.ctx);
+			expect(pi.row).toContain("23%");
+			expect(pi.notifications.at(-1)?.type).toBe("info");
+			expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(2);
+
+			advanceTo(4 * MINUTE);
+			await first.command("usage", pi.ctx);
+			expect(pi.notifications.at(-1)?.type).toBe("warning");
+			expect(requestsTo(requests, CLAUDE_USAGE)).toHaveLength(2);
+			expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(0);
+		} finally {
+			await chmod(CLAUDE_CONFIG_DIR, 0o700);
+		}
+	});
 
 	test("renews the target of a credential symlink without replacing the link", async () => {
 		const target = join(CLAUDE_CONFIG_DIR, "login.json");
@@ -400,6 +498,30 @@ describe("Claude usage lock", () => {
 		expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(2);
 	});
 
+	for (const [reason, response, pauses] of [
+		["rate limit", () => json({}, { status: 429 }), [5, 15, 30]],
+		["Retry-After", () => json({}, { status: 429, headers: { "retry-after": "1800" } }), [30, 60]],
+		["rejected refresh token", () => json({ error: "invalid_grant" }, { status: 400 }), [15, 30]],
+	] as const) {
+		test(`a renewal ${reason} pauses every session, but not a new login`, async () => {
+			await writeCredentials(NOW.getTime() - 1_000);
+			const requests = mockFetch({ [CLAUDE_TOKEN]: response, [CLAUDE_USAGE]: usageWindows });
+			const sessions = await openSessions(2);
+			await sessions[0]?.refresh();
+			for (const [index, minute] of pauses.entries()) {
+				advanceTo(minute * MINUTE - 1);
+				for (const session of sessions) await session.refresh();
+				expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(index + 1);
+				advanceTo(minute * MINUTE);
+				for (const session of sessions) await session.refresh();
+				expect(requestsTo(requests, CLAUDE_TOKEN)).toHaveLength(index + 2);
+			}
+			await writeFile(CREDENTIALS, JSON.stringify({ claudeAiOauth: { accessToken: "new-login" } }));
+			await sessions[1]?.refresh();
+			expect(sessions[1]?.percent).toBe("23%");
+		});
+	}
+
 	test("/usage waits for a request that another session is already making", async () => {
 		setSystemTime();
 		const endpoint = claudeEndpoint(30);
@@ -414,6 +536,92 @@ describe("Claude usage lock", () => {
 		expect(second?.percent).toBe("30%");
 		expect(second?.pi.notifications).toEqual([{ message: "Usage refreshed", type: "info" }]);
 		expect(endpoint.requests).toHaveLength(1);
+	});
+
+	describe("owner checks", () => {
+		/** Leave a lock behind as if the process `pid` was still using it. */
+		async function heldLock(pid: number, scope?: string) {
+			process.env.CLAUDE_CODE_OAUTH_TOKEN = "test-login";
+			let marker = "";
+			const requests = mockFetch({
+				[CLAUDE_USAGE]: async () => {
+					if (!marker) {
+						const name = (await readdir(AGENT_DIR)).find((file) => file.endsWith(".lock"))!;
+						const [owner = ""] = await readdir(join(AGENT_DIR, name));
+						marker = join(AGENT_DIR, name, owner);
+					}
+					return json({ five_hour: { utilization: 30 } });
+				},
+			});
+			const [session] = await openSessions(1);
+			await session!.usage();
+			const [, ownScope = ""] = marker.match(/owner-([0-9a-f]{32})-/) ?? [];
+			expect(marker).toContain(`-${process.pid}-`);
+			const path = marker.replace(`${ownScope}-${process.pid}-`, `${scope ?? ownScope}-${pid}-`);
+			await mkdir(join(path, ".."));
+			await writeFile(path, "");
+			return { session: session!, requests, release: () => rm(join(path, ".."), { recursive: true }) };
+		}
+
+		async function deadProcess(): Promise<number> {
+			const child = Bun.spawn([process.execPath, "--version"], { stdout: "ignore" });
+			await child.exited;
+			return child.pid;
+		}
+
+		/** Make command waits pass without really waiting. */
+		function fakeWait() {
+			let now = 0;
+			const spy = spyOn(performance, "now").mockImplementation(() => now);
+			return { passTo: (ms: number) => void (now = ms), restore: () => spy.mockRestore() };
+		}
+
+		test("a dead session's lock is taken over right away, even by automatic refreshes", async () => {
+			const { session, requests } = await heldLock(await deadProcess());
+			advanceTo(2 * MINUTE);
+			await session.refresh();
+			expect(requests).toHaveLength(2);
+			expect(await readdir(AGENT_DIR)).toEqual(["usage-cache.json"]);
+		});
+
+		test("a process that can't be checked from here is never assumed dead", async () => {
+			const { session, requests } = await heldLock(await deadProcess(), "0".repeat(32));
+			const wait = fakeWait();
+			try {
+				advanceTo(2 * MINUTE);
+				await session.refresh();
+				const usage = session.usage();
+				await Bun.sleep(60);
+				wait.passTo(15_000);
+				await usage;
+			} finally {
+				wait.restore();
+			}
+			expect(requests).toHaveLength(1);
+			expect(session.pi.notifications.at(-1)?.type).toBe("warning");
+		});
+
+		for (const released of [true, false]) {
+			test(`/usage waits longer for a running session, ${released ? "until it finishes" : "but not forever"}`, async () => {
+				const { session, requests, release } = await heldLock(process.pid);
+				const wait = fakeWait();
+				try {
+					let done = false;
+					const usage = session.usage().then(() => void (done = true));
+					await Bun.sleep(60);
+					wait.passTo(44_000);
+					await Bun.sleep(60);
+					expect(done).toBe(false);
+					if (released) await release();
+					else wait.passTo(45_000);
+					await usage;
+				} finally {
+					wait.restore();
+				}
+				expect(requests).toHaveLength(released ? 2 : 1);
+				expect(session.pi.notifications.at(-1)?.type).toBe(released ? "info" : "warning");
+			});
+		}
 	});
 
 	test("takes over a lock only after its session must have died", async () => {
@@ -469,6 +677,21 @@ describe("saved Claude usage", () => {
 
 		expect([work?.percent, personal?.percent]).toEqual(["64%", "17%"]);
 		expect(requests).toHaveLength(2);
+	});
+
+	test("never carries over to an unknown token, even in the same login file", async () => {
+		await writeCredentials(NOW.getTime() + HOUR);
+		let status = 200;
+		mockFetch({ [CLAUDE_USAGE]: () => (status === 200 ? usageWindows() : json({}, { status })) });
+		const [session] = await openSessions(1);
+		await session?.refresh();
+		expect(session?.percent).toBe("23%");
+
+		// This may be a renewal by Claude Code or another account. The file doesn't say which.
+		status = 503;
+		await writeFile(CREDENTIALS, JSON.stringify({ claudeAiOauth: { accessToken: "unknown" } }));
+		await session?.refresh();
+		expect(session?.pi.row).toContain("usage n/a");
 	});
 
 	test("holds no credentials and is private to the user", async () => {

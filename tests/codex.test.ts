@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DAY, HOUR, MINUTE, NOW, codexToken, createContext, json, loadExtension, mockFetch, useTestEnvironment } from "./harness.ts";
+import { DAY, HOUR, MINUTE, NOW, advanceTo, codexToken, createContext, json, loadExtension, mockFetch, useTestEnvironment } from "./harness.ts";
 
 useTestEnvironment();
 
@@ -71,6 +71,17 @@ describe("OpenAI Codex", () => {
 			await (await loadExtension()).emit("model_select", pi.ctx);
 			expect(pi.row).toContain(percent);
 		}
+		expect(requests).toHaveLength(2);
+	});
+
+	test("a rate limit survives token rotation for that member only", async () => {
+		const first = codexToken("shared", "first-member");
+		const requests = mockFetch({ [CODEX_USAGE]: () => json({}, { status: 429, headers: { "retry-after": "1800" } }) });
+		await (await loadExtension()).emit("model_select", codexContext(first).ctx);
+		advanceTo(30 * MINUTE - 1);
+		await (await loadExtension()).emit("model_select", codexContext(`${first}-rotated`).ctx);
+		expect(requests).toHaveLength(1);
+		await (await loadExtension()).emit("model_select", codexContext(codexToken("shared", "second-member")).ctx);
 		expect(requests).toHaveLength(2);
 	});
 

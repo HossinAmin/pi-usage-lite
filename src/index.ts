@@ -8,8 +8,21 @@
 
 import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
-import { type FileHandle, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import {
+	type FileHandle,
+	lstat,
+	mkdir,
+	open,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	rename,
+	rmdir,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -17,6 +30,9 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 const STATUS_ID = "usage";
 const POLL_MS = 5_000;
 const REFRESH_MS = 60_000;
+/** How often an idle session confirms its login while the shared reading is still fresh. */
+const LOGIN_CHECK_MS = 2 * REFRESH_MS;
+const MAX_BACKOFF_MS = 15 * REFRESH_MS;
 const MAX_AGE_MS = 5 * 60 * 60_000;
 const MAX_CACHE_BYTES = 256 * 1024;
 const CACHE_PATH = join(getAgentDir(), "usage-cache.json");
@@ -31,6 +47,11 @@ interface UsageProvider {
 	/** Optional aliases beyond the exact provider ID. */
 	matches?(provider: string): boolean;
 	refreshMs?: number;
+	/**
+	 * Set only if connect just reads local files or variables. Otherwise it may run
+	 * a key command or renew a token, so the five-second timer avoids calling it.
+	 */
+	cheapConnect?: boolean;
 	/** Resolve the current login. An absent login must never read a previous login's usage. */
 	connect(ctx: ExtensionContext): Promise<UsageSource | undefined>;
 }
@@ -40,8 +61,17 @@ interface UsageSource {
 	identity: (string | undefined)[];
 	/** If fetch rotates credentials, coordinate on their stable path, not the changing token. */
 	credentialFile?: string;
+	/** Set by the common layer while it holds the credential lock. Never rotate credentials without it. */
+	mayRenew?: boolean;
+	/** A rate limit on the preferred endpoint while a fallback works. Saved with the reading for all sessions. */
+	primaryLimit?: Cooldown;
 	/** Return only display data, never credentials, raw responses, or the model name. */
 	fetch(this: UsageSource, previous: UsagePart[]): Promise<UsagePart[] | undefined>;
+}
+
+interface Cooldown {
+	at: number;
+	waitMs: number;
 }
 
 interface QuotaWindow {
@@ -103,6 +133,12 @@ function fingerprint(...values: (string | undefined)[]): string {
 	return createHash("sha256").update(JSON.stringify(values)).digest("hex").slice(0, 32);
 }
 
+/** Whether less than `ms` has passed since `at`. A clock moved backwards counts as elapsed. */
+function within(at: number, ms: number): boolean {
+	const age = Date.now() - at;
+	return age >= 0 && age < ms;
+}
+
 // ---------------------------------------------------------------------------
 // Shared storage and coordination
 // ---------------------------------------------------------------------------
@@ -115,15 +151,48 @@ interface UsageEntry {
 	failed?: boolean;
 	fetchedAt: number;
 	parts: UsagePart[];
+	primaryLimit?: Cooldown;
 }
 
 type UsageStore = Record<string, UsageEntry>;
-type RefreshMode = "auto" | "force" | "all";
+type RefreshMode = "poll" | "auto" | "force" | "all";
 
 // One short lock for a read/merge/write, separate locks for slow requests. A
 // stalled provider must not block readers or any other account's network I/O.
 const LOCK_EXPIRY_MS = 60_000;
+// The slowest request (a Claude renewal, then usage) takes about 40 seconds.
+// Commands wait that long only for an owner known to be running.
+const COMMAND_WAIT_MS = 15_000;
+const COMMAND_LIVE_WAIT_MS = 45_000;
 type Unlock = () => Promise<void>;
+
+// A process ID only means something on one machine, boot and PID namespace. The
+// agent directory can be shared with containers or other hosts, where a process
+// that looks missing from here may well be running.
+const processScope: Promise<string> = (async () => {
+	try {
+		if (process.platform !== "linux") return fingerprint(process.platform, hostname());
+		return fingerprint(await readFile("/proc/sys/kernel/random/boot_id", "utf8"), await readlink("/proc/self/ns/pid"));
+	} catch {
+		return fingerprint(randomUUID()); // Matches no other process, so only the expiry applies.
+	}
+})();
+
+/** True or false only if certain, undefined if the owner can't be checked from here. */
+async function ownerAlive(owner?: string): Promise<boolean | undefined> {
+	const [, scope, pid] = owner?.match(/^owner-([0-9a-f]{32})-([1-9]\d*)-/) ?? [];
+	if (!pid || scope !== (await processScope)) return undefined;
+	try {
+		process.kill(Number(pid), 0); // Signal 0 only checks that the process exists.
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH" ? false : undefined;
+	}
+}
+
+function notWritable(error: unknown): boolean {
+	return ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
 
 async function releaseLock(path: string, owner?: string): Promise<void> {
 	// Remove only the exact owner observed. If another waiter already took over,
@@ -132,9 +201,12 @@ async function releaseLock(path: string, owner?: string): Promise<void> {
 	await rmdir(path);
 }
 
-async function acquireLock(path: string, waitMs: number): Promise<Unlock | undefined> {
-	const owner = `owner-${randomUUID()}`;
-	for (let waited = 0; ; waited += 25) {
+/** Resolves to undefined if the lock stays taken, and throws if it can't be created at all. */
+async function acquireLock(path: string, waitMs: number, liveWaitMs = waitMs): Promise<Unlock | undefined> {
+	const owner = `owner-${await processScope}-${process.pid}-${randomUUID()}`;
+	const startedAt = performance.now();
+	while (true) {
+		let alive: boolean | undefined;
 		try {
 			await mkdir(path, { mode: 0o700 });
 			await writeFile(join(path, owner), "", { flag: "wx", mode: 0o600 });
@@ -149,25 +221,33 @@ async function acquireLock(path: string, waitMs: number): Promise<Unlock | undef
 			const [holder] = await readdir(path);
 			if (holder && !holder.startsWith("owner-")) return undefined;
 			const { mtimeMs } = holder ? await lstat(join(path, holder)) : dir;
-			if (Date.now() - mtimeMs >= LOCK_EXPIRY_MS) {
+			alive = await ownerAlive(holder);
+			if (alive === false || Date.now() - mtimeMs >= LOCK_EXPIRY_MS) {
 				await releaseLock(path, holder);
 				continue;
 			}
-		} catch {
-			// The owner changed while we were checking.
+		} catch (error) {
+			// A lock left in a directory that has become read-only can never be released.
+			if (notWritable(error)) throw error;
+			// Otherwise the owner changed while we were checking.
 		}
-		if (waited >= waitMs) return undefined;
+		if (performance.now() - startedAt >= (alive ? liveWaitMs : waitMs)) return undefined;
 		await sleep(25);
 	}
 }
 
-async function writePrivateFile(path: string, contents: string, beforeReplace?: () => Promise<void>): Promise<void> {
+/** Returns false, leaving the file alone, if `mayReplace` turns down the replacement at the last moment. */
+async function writePrivateFile(path: string, contents: string, mayReplace?: () => Promise<boolean>): Promise<boolean> {
 	const temp = `${path}.${randomUUID()}.tmp`;
 	try {
 		await writeFile(temp, contents, { flag: "wx", mode: 0o600 });
-		if (beforeReplace) await beforeReplace();
+		if (mayReplace && !(await mayReplace())) {
+			await unlink(temp);
+			return false;
+		}
 		// Readers see either the old file or the complete new file, never half a write.
 		await rename(temp, path);
+		return true;
 	} catch (error) {
 		await unlink(temp).catch(() => {});
 		throw error;
@@ -180,7 +260,10 @@ const local = new Map<string, UsageEntry>();
 function validEntry(entry: UsageEntry): boolean {
 	if (!entry || typeof entry.revision !== "string" || !Array.isArray(entry.parts)) return false;
 	if (![entry.triedAt, entry.fetchedAt, entry.waitMs].every(Number.isFinite)) return false;
-	if (Date.now() - entry.triedAt > Math.max(MAX_AGE_MS, entry.waitMs)) return false;
+	const limit = entry.primaryLimit;
+	if (limit && ![limit.at, limit.waitMs].every(Number.isFinite)) return false;
+	const limitedUntil = limit ? limit.at + limit.waitMs : 0;
+	if (Date.now() > Math.max(entry.triedAt + Math.max(MAX_AGE_MS, entry.waitMs), limitedUntil)) return false;
 	return entry.parts.every((part) => {
 		if (typeof part === "string") return true;
 		if (typeof part?.label !== "string" || !Number.isFinite(part.percent)) return false;
@@ -258,21 +341,28 @@ async function saveEntry(key: string, entry: UsageEntry, previous?: UsageEntry):
 	return entry;
 }
 
-class RateLimited extends Error {
+/** The server asked for a pause, or an early retry has no chance of working. */
+class RetryLater extends Error {
 	readonly retryAfterMs: number;
 
 	constructor(retryAfterMs: number) {
-		super("Usage rate limited");
+		super("Usage request must wait");
 		this.retryAfterMs = retryAfterMs;
 	}
 }
 
-async function usageRequest(url: string | URL, init: RequestInit): Promise<Response> {
-	const response = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
+/** Pauses of 5, 10, then 15 minutes, or longer if the server asks. */
+function backoffMs(retryAfterMs: number, previousWaitMs = 0): number {
+	const delay = Math.max(5 * REFRESH_MS, previousWaitMs * 2);
+	return Math.max(Math.min(delay, MAX_BACKOFF_MS), retryAfterMs);
+}
+
+async function usageRequest(url: string | URL, init: RequestInit, timeoutMs = 10_000): Promise<Response> {
+	const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 	if (response.status === 429) {
 		const retry = response.headers.get("retry-after") ?? "";
 		const ms = /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
-		throw new RateLimited(Number.isFinite(ms) ? ms : 0);
+		throw new RetryLater(Number.isFinite(ms) ? ms : 0);
 	}
 	return response;
 }
@@ -280,17 +370,16 @@ async function usageRequest(url: string | URL, init: RequestInit): Promise<Respo
 async function requestUsage(source: UsageSource, previous?: UsageEntry, refreshMs = REFRESH_MS): Promise<UsageEntry> {
 	const revision = randomUUID();
 	let waitMs = REFRESH_MS;
+	source.primaryLimit = previous?.primaryLimit;
 	try {
 		const usage = await source.fetch(previous?.parts ?? []);
 		if (usage && formatUsage(usage)) {
 			const now = Date.now();
-			return { revision, triedAt: now, waitMs: refreshMs, fetchedAt: now, parts: usage };
+			const { primaryLimit } = source;
+			return { revision, triedAt: now, waitMs: refreshMs, fetchedAt: now, parts: usage, primaryLimit };
 		}
 	} catch (error) {
-		if (error instanceof RateLimited) {
-			const delay = Math.max(5 * REFRESH_MS, (previous?.waitMs ?? 0) * 2);
-			waitMs = Math.max(Math.min(delay, 15 * REFRESH_MS), error.retryAfterMs);
-		}
+		if (error instanceof RetryLater) waitMs = backoffMs(error.retryAfterMs, previous?.waitMs);
 	}
 	// A manual request can bypass a cooldown but a failed one must not shorten it.
 	const triedAt = Date.now();
@@ -302,68 +391,117 @@ async function requestUsage(source: UsageSource, previous?: UsageEntry, refreshM
 		failed: true,
 		fetchedAt: previous?.fetchedAt ?? 0,
 		parts: previous?.parts ?? [],
+		primaryLimit: source.primaryLimit,
 	};
 }
 
 function stillFresh(entry?: UsageEntry): boolean {
-	if (!entry) return false;
-	const age = Date.now() - entry.triedAt;
-	return age >= 0 && age < entry.waitMs;
+	return entry !== undefined && within(entry.triedAt, entry.waitMs);
+}
+
+// Pi's lookups have no deadline of their own, and one that hangs must not block
+// this provider forever. Its own token renewals give up after 15 seconds.
+const CONNECT_TIMEOUT_MS = 30_000;
+// Only tracks completion, so no credentials are kept here.
+const connecting = new Map<string, Promise<void>>();
+
+/** Resolve the login after any lookup already running for this provider, never alongside or instead of it. */
+async function connectTo(provider: UsageProvider, ctx: ExtensionContext): Promise<UsageSource | undefined> {
+	const previous = connecting.get(provider.providerId);
+	const lookup = (async () => {
+		await previous;
+		const timer = new AbortController();
+		const timeout = sleep(CONNECT_TIMEOUT_MS, undefined, { ref: false, signal: timer.signal }).then(() => {
+			throw new Error("Login lookup timed out");
+		});
+		try {
+			return await Promise.race([provider.connect(ctx), timeout]);
+		} finally {
+			timer.abort();
+		}
+	})();
+	const settled = lookup.then(() => {}, () => {});
+	connecting.set(provider.providerId, settled);
+	try {
+		return await lookup;
+	} finally {
+		if (connecting.get(provider.providerId) === settled) connecting.delete(provider.providerId);
+	}
+}
+
+interface SyncResult {
+	/** The verified account, as an opaque store key. Absent when signed out or if the login just changed. */
+	key?: string;
+	entry?: UsageEntry;
+	login: "ok" | "missing" | "error" | "changed";
+	/** Another session is already requesting this account. */
+	busy?: boolean;
 }
 
 async function syncUsage(
 	provider: UsageProvider,
 	ctx: ExtensionContext,
-	mode: RefreshMode,
-): Promise<UsageEntry | undefined> {
+	mode: Exclude<RefreshMode, "poll">,
+): Promise<SyncResult> {
 	const keyFor = (source: UsageSource) => `${provider.providerId}:${fingerprint(...source.identity)}`;
-	// An auth lookup error leaves us without a verified account, just like logout.
-	const connect = () => provider.connect(ctx).catch(() => undefined);
-	let source = await connect();
-	if (!source) return undefined;
+	let source: UsageSource | undefined;
+	try {
+		source = await connectTo(provider, ctx);
+	} catch {
+		// This leaves us without a verified account, just like logout.
+		return { login: "error" };
+	}
+	if (!source) return { login: "missing" };
 	const key = keyFor(source);
 	const initial = await readEntry(key);
-	if (mode !== "force" && stillFresh(initial)) return initial;
+	if (mode !== "force" && stillFresh(initial)) return { login: "ok", key, entry: initial };
 
 	const { credentialFile } = source;
-	const path = credentialFile ? `${credentialFile}.usage.lock` : `${CACHE_PATH}.${fingerprint(key)}.lock`;
+	const accountLock = `${CACHE_PATH}.${fingerprint(key)}.lock`;
+	const credentialLock = credentialFile && `${credentialFile}.usage.lock`;
+	const waits: [number, number] = mode === "auto" ? [0, 0] : [COMMAND_WAIT_MS, COMMAND_LIVE_WAIT_MS];
 	let unlock: Unlock | undefined;
-	try {
-		unlock = await acquireLock(path, mode === "auto" ? 0 : 15_000);
-	} catch {
-		// Never rotate credentials without a lock. For read-only providers, a
-		// missing agent directory just means the session has to work locally.
-		if (!credentialFile) {
-			const entry = await requestUsage(source, initial, provider.refreshMs);
-			local.set(key, entry);
-			return entry;
+	let mayRenew = false;
+	// A read-only login can still be used until it expires, just not renewed. If
+	// the agent directory isn't writable either, this session has to work alone.
+	for (const path of credentialLock ? [credentialLock, accountLock] : [accountLock]) {
+		try {
+			unlock = await acquireLock(path, ...waits);
+		} catch {
+			continue;
 		}
-	}
-	if (!unlock) {
-		// Idle sessions will see the result on their next tick. Commands must not
-		// report a cached reading as a successful request after timing out.
-		return mode === "auto" || !initial ? initial : { ...initial, failed: true };
+		if (!unlock) {
+			// Idle sessions will see the result on their next tick. Commands must not
+			// report a cached reading as a successful request after timing out.
+			const entry = mode === "auto" || !initial ? initial : { ...initial, failed: true };
+			return { login: "ok", key, entry, busy: true };
+		}
+		mayRenew = path === credentialLock;
+		break;
 	}
 	try {
+		const reconnect = () => connectTo(provider, ctx).catch(() => undefined);
 		if (credentialFile) {
 			// A different session may have renewed the login while we waited.
-			source = await connect();
-			if (source?.credentialFile !== credentialFile) return undefined;
+			source = await reconnect();
+			if (source?.credentialFile !== credentialFile) return { login: "changed" };
 		}
+		source.mayRenew = mayRenew;
 		const latest = await readEntry(keyFor(source));
 		// /usage skips the TTL, but shares an attempt completed while waiting.
-		if (mode === "force" && latest && latest.revision !== initial?.revision) return latest;
-		if (mode !== "force" && stillFresh(latest)) return latest;
+		if (mode === "force" ? latest && latest.revision !== initial?.revision : stillFresh(latest)) {
+			return { login: "ok", key: keyFor(source), entry: latest };
+		}
 		const entry = await requestUsage(source, latest, provider.refreshMs);
 		// Other clients don't use our lock. Don't publish or display an old login's
 		// reading if the credentials changed while the request was in flight.
 		if (credentialFile) {
-			const current = await connect();
-			if (current?.credentialFile !== credentialFile || keyFor(current) !== keyFor(source)) return undefined;
+			const current = await reconnect();
+			if (current?.credentialFile !== credentialFile || keyFor(current) !== keyFor(source)) return { login: "changed" };
 		}
-		return await saveEntry(keyFor(source), entry, latest);
+		return { login: "ok", key: keyFor(source), entry: await saveEntry(keyFor(source), entry, latest) };
 	} finally {
-		await unlock();
+		await unlock?.();
 	}
 }
 
@@ -433,6 +571,7 @@ const kimiCoding: UsageProvider = {
 		const base = (auth?.baseUrl ?? "https://api.kimi.com/coding").replace(/\/+$/, "");
 		const bearer = authorization || `Bearer ${auth?.apiKey}`;
 		return {
+			// Pi stores no account ID for Kimi, so a renewed token counts as a new login.
 			identity: [base, bearer],
 			async fetch(previous) {
 				const res = await usageRequest(`${base}/v1/usages`, {
@@ -597,12 +736,42 @@ async function readClaudeCredentials(): Promise<ClaudeLoginFile | undefined> {
 	}
 }
 
+interface RenewedTokens {
+	accessToken: string;
+	refreshToken: string;
+	expiresAt: number;
+}
+
+/**
+ * Swap in renewed tokens if this is still the same login. Claude Code writes to
+ * the file without our lock: it may log out, switch accounts, renew the token
+ * itself, or update unrelated entries, which have to survive.
+ */
+async function saveClaudeTokens(file: ClaudeLoginFile, renewed: RenewedTokens): Promise<boolean> {
+	const before = file.credentials.claudeAiOauth;
+	for (let attempt = 0; attempt < 10; attempt++) {
+		if (attempt) await sleep(25);
+		const latest = await readClaudeCredentials();
+		if (!latest) continue; // Either logged out or caught halfway through a write.
+		const oauth = latest.credentials?.claudeAiOauth;
+		if (latest.path !== file.path) return false;
+		if (oauth?.accessToken !== before?.accessToken || oauth?.refreshToken !== before?.refreshToken) return false;
+		const contents = JSON.stringify({ ...latest.credentials, claudeAiOauth: { ...oauth, ...renewed } });
+		// Recheck just before the atomic rename. If anything changed, merge again.
+		const saved = await writePrivateFile(file.path, contents, async () => {
+			const current = await readClaudeCredentials();
+			return current?.path === latest.path && current.contents === latest.contents;
+		});
+		if (saved) return true;
+	}
+	return false;
+}
+
 async function refreshClaudeAccessToken(file: ClaudeLoginFile): Promise<string | undefined> {
-	const { credentials } = file;
-	const oauth = credentials.claudeAiOauth;
+	const oauth = file.credentials.claudeAiOauth;
 	if (!oauth?.refreshToken) return undefined;
 	try {
-		const res = await fetch(CLAUDE_TOKEN_URL, {
+		const res = await usageRequest(CLAUDE_TOKEN_URL, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
@@ -615,37 +784,31 @@ async function refreshClaudeAccessToken(file: ClaudeLoginFile): Promise<string |
 				client_id: CLAUDE_CLIENT_ID,
 				...(oauth.scopes?.length ? { scope: oauth.scopes.join(" ") } : {}),
 			}),
-			signal: AbortSignal.timeout(30_000),
-		});
+		}, 30_000);
+		// A rejected refresh token stays rejected. Signing in again changes the
+		// account key, so this pause never delays a new login.
+		if ([400, 401, 403].includes(res.status)) throw new RetryLater(MAX_BACKOFF_MS);
 		if (!res.ok) return undefined;
 		const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
 		if (typeof data.access_token !== "string" || typeof data.refresh_token !== "string") return undefined;
 		if (typeof data.expires_in !== "number") return undefined;
 
 		// Refresh tokens rotate, so persist the new pair like Claude Code does.
-		credentials.claudeAiOauth = {
-			...oauth,
+		const saved = await saveClaudeTokens(file, {
 			accessToken: data.access_token,
 			refreshToken: data.refresh_token,
 			expiresAt: Date.now() + data.expires_in * 1000,
-		};
-		await writePrivateFile(file.path, JSON.stringify(credentials), async () => {
-			// Claude Code can log out, switch accounts, or renew independently.
-			// Recheck the snapshot just before the atomic rename, not before the POST.
-			const latest = await readClaudeCredentials();
-			if (latest?.path !== file.path || latest.contents !== file.contents) {
-				throw new Error("Claude credentials changed during renewal");
-			}
 		});
-		return data.access_token;
-	} catch {
+		return saved ? data.access_token : undefined;
+	} catch (error) {
+		if (error instanceof RetryLater) throw error;
 		return undefined;
 	}
 }
 
-function currentClaudeToken(credentials?: ClaudeCodeCredentials): string | undefined {
+function currentClaudeToken(credentials: ClaudeCodeCredentials | undefined, skewMs: number): string | undefined {
 	const oauth = credentials?.claudeAiOauth;
-	if (typeof oauth?.expiresAt === "number" && oauth.expiresAt - Date.now() <= CLAUDE_REFRESH_SKEW_MS) return undefined;
+	if (typeof oauth?.expiresAt === "number" && oauth.expiresAt - Date.now() <= skewMs) return undefined;
 	return oauth?.accessToken;
 }
 
@@ -666,17 +829,21 @@ const claudeCodeBridge: UsageProvider = {
 	providerId: "claude-bridge",
 	label: "claude",
 	refreshMs: 2 * REFRESH_MS,
+	cheapConnect: true,
 	async connect() {
 		const envToken = process.env.CLAUDE_CODE_OAUTH_TOKEN || undefined;
 		const file = envToken ? undefined : await readClaudeCredentials();
 		const login = envToken ?? file?.credentials?.claudeAiOauth?.accessToken;
 		if (!login) return undefined;
 		return {
+			// The login file holds no account ID, and its path outlives account
+			// switches. A token renewed by Claude Code therefore counts as a new login.
 			identity: [login],
 			credentialFile: file?.path,
 			async fetch() {
-				let token = envToken ?? currentClaudeToken(file?.credentials);
-				if (!token && file) {
+				// Renew early, but use a login that can't be renewed until it expires.
+				let token = envToken ?? currentClaudeToken(file?.credentials, this.mayRenew ? CLAUDE_REFRESH_SKEW_MS : 0);
+				if (!token && file && this.mayRenew) {
 					token = await refreshClaudeAccessToken(file);
 					if (token) this.identity = [token];
 				}
@@ -833,11 +1000,33 @@ const openCodeZen: UsageProvider = {
 			identity: [apiKey, config?.workspaceId, config?.authCookie],
 			async fetch() {
 				const account = fingerprint(...this.identity);
-				if (apiKey && (!config || zenDashboardOnly !== account)) {
-					const official = await fetchZenCreditsApi(apiKey, account);
-					if (official) return [official];
+				if (!config) {
+					const official = apiKey && (await fetchZenCreditsApi(apiKey, account));
+					return official ? [official] : undefined;
 				}
-				return config ? parts(await fetchZenDashboard(config)) : undefined;
+				// While the credits API is rate limited, use only the dashboard.
+				let limit = this.primaryLimit;
+				if (!limit || !within(limit.at, limit.waitMs)) {
+					try {
+						const official =
+							apiKey && zenDashboardOnly !== account ? await fetchZenCreditsApi(apiKey, account) : undefined;
+						limit = this.primaryLimit = undefined;
+						if (official) return [official];
+					} catch (error) {
+						if (!(error instanceof RetryLater)) throw error;
+						limit = this.primaryLimit = { at: Date.now(), waitMs: backoffMs(error.retryAfterMs, limit?.waitMs) };
+					}
+				}
+				let retryAfterMs = 0;
+				try {
+					const usage = await fetchZenDashboard(config);
+					if (usage || !limit) return parts(usage);
+				} catch (error) {
+					if (!limit) throw error;
+					if (error instanceof RetryLater) retryAfterMs = error.retryAfterMs;
+				}
+				// Both failed, so pause this account at least as long as the credits API asked.
+				throw new RetryLater(Math.max(retryAfterMs, limit.at + limit.waitMs - Date.now()));
 			},
 		};
 	},
@@ -860,11 +1049,36 @@ function usageText(entry?: UsageEntry): string | undefined {
 	return formatUsage(entry.parts) || undefined;
 }
 
+/** What the timer remembers between ticks. Holds an opaque store key, never credentials. */
+interface PollState {
+	handler: UsageProvider;
+	key?: string;
+	checkedAt: number;
+	/** Pause before the next login lookup when there is no fresh reading to show. */
+	retryMs: number;
+	errors: number;
+}
+
+function nextPollState(handler: UsageProvider, result: SyncResult, previous?: PollState): PollState {
+	const errors = result.login === "error" ? (previous?.handler === handler ? previous.errors : 0) + 1 : 0;
+	let retryMs = 0;
+	if (errors) retryMs = Math.min(REFRESH_MS * 2 ** (errors - 1), MAX_BACKOFF_MS);
+	else if (result.login === "missing") retryMs = REFRESH_MS;
+	// The other session's reading appears in the store. Look up the login again
+	// only if that takes unusually long, for example because the session died.
+	else if (result.busy) retryMs = REFRESH_MS / 2;
+	return { handler, key: result.key, checkedAt: Date.now(), retryMs, errors };
+}
+
 export default function (pi: ExtensionAPI) {
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let row: string | undefined;
 	let stopped = false;
 	let selection = 0;
+	let poll: PollState | undefined;
+	let pending: { selection: number; handler: UsageProvider; done: Promise<UsageEntry | undefined> } | undefined;
+	let started = 0;
+	let applied = 0;
 
 	function showRow(ctx: ExtensionContext, line: string | undefined): void {
 		if (line === row) return;
@@ -872,24 +1086,56 @@ export default function (pi: ExtensionAPI) {
 		row = line;
 	}
 
-	async function refresh(ctx: ExtensionContext, mode: RefreshMode = "auto"): Promise<boolean> {
-		if (stopped || !ctx.hasUI) return false;
+	/** The shared reading, if the timer has no reason yet to look up the login again. */
+	async function pollStore(handler: UsageProvider): Promise<{ entry?: UsageEntry } | undefined> {
+		if (handler.cheapConnect || poll?.handler !== handler) return undefined;
+		const { key, checkedAt, retryMs } = poll;
+		const entry = key ? await readEntry(key) : undefined;
+		return within(checkedAt, stillFresh(entry) ? LOGIN_CHECK_MS : retryMs) ? { entry } : undefined;
+	}
+
+	/** Refresh the active provider's row. Returns the reading even if the row has moved on since. */
+	async function refresh(ctx: ExtensionContext, mode: RefreshMode = "auto"): Promise<UsageEntry | undefined> {
+		if (stopped || !ctx.hasUI) return undefined;
 		const handler = handlerFor(ctx);
 		if (!handler) {
 			showRow(ctx, undefined);
-			return false;
+			return undefined;
 		}
-		const selected = selection;
+		// Automatic refreshes join the one already running. Commands never do, since
+		// the login may have changed after it started.
+		const automatic = mode === "poll" || mode === "auto";
+		if (automatic && pending?.selection === selection && pending.handler === handler) return pending.done;
+		const current = { selection, handler, done: update(ctx, handler, mode) };
+		pending = current;
 		try {
-			const entry = await syncUsage(handler, ctx, mode);
-			// The new selection can use the same provider with a different account.
-			if (stopped || selected !== selection || handlerFor(ctx) !== handler) return false;
-			const text = usageText(entry);
-			const line = `${handler.label} ${ctx.model?.id ?? ""} · ${text ?? "usage n/a"}`;
+			return await current.done;
+		} finally {
+			if (pending === current) pending = undefined;
+		}
+	}
+
+	async function update(
+		ctx: ExtensionContext,
+		handler: UsageProvider,
+		mode: RefreshMode,
+	): Promise<UsageEntry | undefined> {
+		const selected = selection;
+		const order = ++started;
+		try {
+			const stored = mode === "poll" ? await pollStore(handler) : undefined;
+			const result = stored ? undefined : await syncUsage(handler, ctx, mode === "poll" ? "auto" : mode);
+			const entry = stored ? stored.entry : result?.entry;
+			// The new selection can use the same provider with a different account. So
+			// can a refresh that started later but finished first. Keep their row.
+			if (stopped || selected !== selection || order < applied || handlerFor(ctx) !== handler) return entry;
+			applied = order;
+			if (result) poll = nextPollState(handler, result, poll);
+			const line = `${handler.label} ${ctx.model?.id ?? ""} · ${usageText(entry) ?? "usage n/a"}`;
 			showRow(ctx, ctx.ui.theme.fg("dim", line));
-			return Boolean(text && !entry?.failed);
+			return entry;
 		} catch {
-			return false;
+			return undefined;
 		}
 	}
 
@@ -897,7 +1143,7 @@ export default function (pi: ExtensionAPI) {
 		stopped = false;
 		if (timer) clearInterval(timer);
 		if (!ctx.hasUI) return;
-		timer = setInterval(() => refresh(ctx), POLL_MS);
+		timer = setInterval(() => refresh(ctx, "poll"), POLL_MS);
 		await refresh(ctx);
 	});
 
@@ -907,6 +1153,7 @@ export default function (pi: ExtensionAPI) {
 		if (timer) clearInterval(timer);
 		timer = undefined;
 		row = undefined;
+		poll = undefined;
 	});
 
 	pi.on("agent_settled", async (_event, ctx) => {
@@ -921,9 +1168,15 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("usage", {
 		description: "Request fresh usage for the selected provider",
 		handler: async (_args, ctx) => {
-			if (!handlerFor(ctx)) {
+			const handler = handlerFor(ctx);
+			if (!handler) {
 				ctx.ui.notify("Usage is not available for this model", "warning");
-			} else if (await refresh(ctx, "force")) {
+				return;
+			}
+			const selected = selection;
+			const entry = await refresh(ctx, "force");
+			const sameSelection = selected === selection && handlerFor(ctx) === handler;
+			if (sameSelection && !entry?.failed && usageText(entry)) {
 				ctx.ui.notify("Usage refreshed", "info");
 			} else {
 				ctx.ui.notify("Could not refresh usage", "warning");
@@ -934,10 +1187,13 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("usage-all", {
 		description: "Show usage for all connected plans",
 		handler: async (_args, ctx) => {
+			// The active provider's result also updates its row and the timer's account.
+			const active = ctx.hasUI ? handlerFor(ctx) : undefined;
 			const results = await Promise.all(
 				USAGE_PROVIDERS.map(async (handler) => {
 					try {
-						const entry = await syncUsage(handler, ctx, "all");
+						const entry =
+							handler === active ? await refresh(ctx, "all") : (await syncUsage(handler, ctx, "all")).entry;
 						// A failed request may retain a previous reading for the row only.
 						const usage = !entry?.failed && usageText(entry);
 						return usage ? `${handler.label}: ${usage}` : undefined;
