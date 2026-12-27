@@ -1,6 +1,8 @@
 # Local credentials and environment files
 usage-zen.json
+usage-cache.json*
 *.credentials.json
+*.credentials.json.*
 .env
 .env.*
 !.env.example
